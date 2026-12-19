@@ -8,6 +8,7 @@ use crate::config::Config;
 use crate::db::Db;
 use crate::model::SeqRecord;
 
+pub mod alerts;
 pub mod auth;
 pub mod config;
 pub mod db;
@@ -57,10 +58,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/notices", get(notices::list).post(notices::create))
         .route("/api/state", get(monitor::state_handler))
         .route("/ws", get(ws::ws_handler))
-        .route("/releases/manifest.json", get(ws::releases::manifest))
-        .route("/releases/{*path}", get(ws::releases::file))
-        .route("/appcast.xml", get(ws::releases::appcast))
-        .route_layer(middleware::from_fn_with_state(state.clone(), auth::require_token));
+        .merge(ws::release_router())
+        .route_layer(middleware::from_fn_with_state(state.clone(), ws::require_token_any));
 
     Router::new()
         .route("/healthz", get(sync::healthz))

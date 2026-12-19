@@ -29,6 +29,7 @@ pub async fn push(State(state): State<Arc<AppState>>, Json(req): Json<PushReques
     }
     match state.db.push(req.records) {
         Ok((resp, accepted)) => {
+            crate::monitor::push_record_notices(&state, &accepted);
             for sr in accepted {
                 let _ = state.events.send(crate::Event::RecordChanged(sr));
             }

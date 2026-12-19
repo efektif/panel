@@ -570,6 +570,7 @@ dependencies = [
  "futures-util",
  "hex",
  "http-body-util",
+ "libc",
  "rusqlite",
  "serde",
  "serde_json",

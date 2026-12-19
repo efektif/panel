@@ -173,3 +173,40 @@ impl Db {
         rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
     }
 }
+
+impl Db {
+    pub fn insert_notice(&self, n: &crate::notices::Notice) -> Result<crate::notices::Notice, String> {
+        let mut c = self.conn.lock().unwrap();
+        let tx = c.transaction().map_err(|e| e.to_string())?;
+        let seq = Self::next_seq(&tx)?;
+        let mut saved = n.clone();
+        saved.id = format!("n-{seq}-{}", n.created_at);
+        tx.execute(
+            "INSERT INTO notices(id, level, title, body, rule, created_at, seq) VALUES (?1,?2,?3,?4,?5,?6,?7)",
+            params![saved.id, saved.level, saved.title, saved.body, saved.rule, saved.created_at, seq],
+        )
+        .map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(saved)
+    }
+
+    pub fn recent_notices(&self, limit: usize) -> Result<Vec<crate::notices::Notice>, String> {
+        let c = self.conn.lock().unwrap();
+        let mut stmt = c
+            .prepare("SELECT id, level, title, body, rule, created_at FROM notices ORDER BY seq DESC LIMIT ?1")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![limit as i64], |r| {
+                Ok(crate::notices::Notice {
+                    id: r.get(0)?,
+                    level: r.get(1)?,
+                    title: r.get(2)?,
+                    body: r.get(3)?,
+                    rule: r.get(4)?,
+                    created_at: r.get(5)?,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+    }
+}
