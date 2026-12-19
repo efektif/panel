@@ -14,5 +14,6 @@
   <key>NSHighResolutionCapable</key><true/>
   <key>NSCalendarsUsageDescription</key><string>Panel shows today's events from your Mac calendar.</string>
   <key>NSAppleEventsUsageDescription</key><string>Panel controls your media players.</string>
+  <key>PanelUpdatePublicKey</key><string></string>
 </dict>
 </plist>

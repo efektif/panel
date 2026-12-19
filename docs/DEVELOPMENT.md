@@ -28,9 +28,11 @@ Update `protocol/schema.json` + fixtures first, then the server, then clients.
 
 ## Signing and auto-update
 
-- **macOS**: signed with a local self-signed `Code Signing` certificate (`codesign --sign "Panel Local"`), hardened runtime. Apple *notarization* needs the paid Developer Program; without it Gatekeeper warns on first launch only (right-click → Open). Auto-update uses Sparkle 2 with an EdDSA key pinned in the app; artifacts come from the panel server over Tailscale (`/appcast.xml`, `/releases/*`).
-- **Omarchy**: release tarballs are GPG-signed; the updater verifies checksum + signature before replacing `~/.config/omarchy/plugins/panel/` and restarting the shell. Daily systemd user timer + "Check for updates" in the popout.
-- Signing keys are never committed (see `.gitignore`). Generate with `scripts/release.sh --init-keys`.
+- Run once: `scripts/release.sh --init-keys`. Creates an Ed25519 update key in `~/.config/panel/keys/` and a local self-signed "Panel Local" code-signing identity (Keychain).
+- **macOS**: app signed with `codesign --sign "Panel Local"` + hardened runtime. Apple *notarization* needs the paid Developer Program; without it Gatekeeper warns on first launch only (right-click → Open). Auto-update is a built-in Ed25519 updater (CryptoKit): the app downloads `<server>/releases/Panel-<ver>.zip`, verifies SHA-256 + signature against the public key embedded in `Info.plist` (`PanelUpdatePublicKey`), verifies the new bundle with `codesign --verify --deep --strict`, then swaps `~/Applications/Panel.app` and relaunches. No Sparkle dependency.
+- **Omarchy**: release tarball is Ed25519-signed (`~/.config/panel/update-pubkey.pem`); `~/.local/bin/panel-update` verifies checksum + signature before replacing `~/.config/omarchy/plugins/panel/` and restarting the shell. Daily systemd user timer + "Check updates" in the popout.
+- Release: `PANEL_RELEASE_HOST=user@server scripts/release.sh 0.2.0` builds, signs, packages, writes `manifest.json` + `appcast.xml`, and rsyncs into `/var/lib/panel/releases`.
+- Signing keys are never committed (see `.gitignore`).
 
 ## Deferred (not in v1)
 

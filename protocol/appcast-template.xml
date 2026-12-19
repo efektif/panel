@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<rss version="2.0" xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle">
+  <channel>
+    <title>Panel</title>
+    <link>{{SERVER}}/appcast.xml</link>
+    <description>Panel releases (Ed25519-signed).</description>
+    <item>
+      <title>Version {{VERSION}}</title>
+      <sparkle:version>{{VERSION}}</sparkle:version>
+      <sparkle:shortVersionString>{{VERSION}}</sparkle:shortVersionString>
+      <enclosure url="{{SERVER}}{{ARTIFACT_URL}}" length="{{SIZE}}" type="application/octet-stream" sparkle:edSignature="{{SIGNATURE}}"/>
+    </item>
+  </channel>
+</rss>

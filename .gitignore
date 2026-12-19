@@ -4,6 +4,8 @@ PLAN.md
 # Rust
 /server/target/
 /server/releases/
+/dist/
+/linux/updater/panel-update.pub
 *.db
 *.db-journal
 *.db-wal

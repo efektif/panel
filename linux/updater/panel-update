@@ -1,0 +1,82 @@
+#!/usr/bin/env bash
+# Checks the panel server's release manifest, verifies the Omarchy plugin tarball
+# (sha256 + Ed25519 signature), and replaces ~/.config/omarchy/plugins/panel.
+# Usage: panel-update [--quiet] [--check]
+set -euo pipefail
+QUIET=0; CHECK_ONLY=0
+for a in "$@"; do
+  case "$a" in --quiet) QUIET=1;; --check) CHECK_ONLY=1;; esac
+done
+say() { [ "$QUIET" = 1 ] || echo "$@"; }
+
+CONF_DIR="$HOME/.config/panel"
+PLUGIN_DIR="$HOME/.config/omarchy/plugins/panel"
+TOKEN=$(cat "$CONF_DIR/token" 2>/dev/null || true)
+SERVER=$(sed -n 's/.*"server"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$CONF_DIR/config.json" 2>/dev/null | head -1)
+SERVER="${PANEL_SERVER:-$SERVER}"
+PUBKEY="$CONF_DIR/update-pubkey.pem"
+[ -n "$SERVER" ] && [ -n "$TOKEN" ] || { echo "panel-update: missing server or token in ~/.config/panel"; exit 1; }
+[ -f "$PUBKEY" ] || { echo "panel-update: missing $PUBKEY (copy the release public key)"; exit 1; }
+
+TMP=$(mktemp -d -t panel-update)
+trap 'rm -rf "$TMP"' EXIT
+HDR="$TMP/hdr"
+printf 'Authorization: Bearer %s\n' "$TOKEN" > "$HDR"
+
+curl -fsS -H @"$HDR" "$SERVER/releases/manifest.json" -o "$TMP/manifest.json"
+read_py=$(python3 - "$TMP/manifest.json" <<'PY'
+import json, sys
+m = json.load(open(sys.argv[1]))
+art = next((a for a in m.get("artifacts", []) if a.get("platform") == "omarchy"), None)
+if not art:
+    print("ERROR"); raise SystemExit(0)
+print(m.get("version", ""))
+print(art.get("url", ""))
+print(art.get("sha256", ""))
+print(art.get("signature", ""))
+PY
+)
+VERSION=$(echo "$read_py" | sed -n 1p)
+[ "$VERSION" != "ERROR" ] && [ -n "$VERSION" ] || { echo "panel-update: no omarchy artifact in manifest"; exit 1; }
+URL=$(echo "$read_py" | sed -n 2p)
+SHA=$(echo "$read_py" | sed -n 3p)
+SIG=$(echo "$read_py" | sed -n 4p)
+
+INSTALLED=$(python3 - <<'PY'
+import json, os
+p = os.path.expanduser("~/.config/omarchy/plugins/panel/manifest.json")
+try: print(json.load(open(p)).get("version", "0"))
+except Exception: print("0")
+PY
+)
+if [ "$INSTALLED" = "$VERSION" ]; then
+  say "panel-update: up to date ($VERSION)"
+  exit 0
+fi
+[ "$CHECK_ONLY" = 1 ] && { say "panel-update: $INSTALLED -> $VERSION available"; exit 0; }
+
+case "$URL" in
+  http://*|https://*) FULL="$URL" ;;
+  *) FULL="$SERVER$URL" ;;
+esac
+curl -fsS -H @"$HDR" "$FULL" -o "$TMP/artifact.tar.gz"
+
+ACTUAL=$(sha256sum "$TMP/artifact.tar.gz" | cut -d' ' -f1)
+[ "$ACTUAL" = "$SHA" ] || { echo "panel-update: checksum mismatch"; exit 1; }
+printf '%s' "$SIG" | base64 -d > "$TMP/artifact.sig" 2>/dev/null || printf '%s' "$SIG" | base64 -D > "$TMP/artifact.sig"
+openssl pkeyutl -verify -pubin -inkey "$PUBKEY" -rawin -in "$TMP/artifact.tar.gz" -sigfile "$TMP/artifact.sig" >/dev/null 2>&1 \
+  || { echo "panel-update: signature verification failed"; exit 1; }
+
+mkdir -p "$TMP/unpack"
+tar -xzf "$TMP/artifact.tar.gz" -C "$TMP/unpack"
+NEWDIR=$(find "$TMP/unpack" -maxdepth 1 -mindepth 1 -type d | head -1)
+[ -n "$NEWDIR" ] || NEWDIR="$TMP/unpack"
+mkdir -p "$(dirname "$PLUGIN_DIR")"
+rm -rf "$PLUGIN_DIR.new"
+cp -r "$NEWDIR" "$PLUGIN_DIR.new"
+rm -rf "$PLUGIN_DIR"
+mv "$PLUGIN_DIR.new" "$PLUGIN_DIR"
+
+if command -v omarchy-restart-shell >/dev/null; then omarchy-restart-shell >/dev/null 2>&1 || true
+elif command -v omarchy-shell >/dev/null; then omarchy-shell shell rescanPlugins >/dev/null 2>&1 || true; fi
+say "panel-update: updated to $VERSION"

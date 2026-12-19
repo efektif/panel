@@ -1,0 +1,6 @@
+[Unit]
+Description=Panel updater (verify + install new Omarchy plugin release)
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/panel-update --quiet

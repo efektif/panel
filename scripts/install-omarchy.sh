@@ -14,6 +14,11 @@ if [ -n "${PANEL_TOKEN:-}" ]; then
   printf '%s' "$PANEL_TOKEN" > "$CONF_DIR/token"
   chmod 600 "$CONF_DIR/token"
 fi
+if [ -f "$ROOT/linux/updater/panel-update.pub" ]; then
+  cp "$ROOT/linux/updater/panel-update.pub" "$CONF_DIR/update-pubkey.pem"
+elif [ -n "${PANEL_SERVER:-}" ] && [ -n "${PANEL_TOKEN:-}" ]; then
+  curl -fsS -H "Authorization: Bearer $PANEL_TOKEN" "$PANEL_SERVER/releases/panel-update.pub" -o "$CONF_DIR/update-pubkey.pem" 2>/dev/null || true
+fi
 if [ -n "${PANEL_SERVER:-}" ]; then
   python3 - "$CONF_DIR/config.json" "$PANEL_SERVER" <<'PY'
 import json, sys
