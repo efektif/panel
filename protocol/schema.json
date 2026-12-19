@@ -1,0 +1,145 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://panel.local/protocol/schema.json",
+  "title": "Panel sync protocol",
+  "description": "Shared contract between the panel server and the macOS / Omarchy clients.",
+  "definitions": {
+    "recordId": { "type": "string", "minLength": 1, "maxLength": 128 },
+    "deviceId": { "type": "string", "minLength": 1, "maxLength": 128 },
+    "timestamp": { "type": "integer", "description": "Unix milliseconds (UTC)", "minimum": 0 },
+    "recordKind": {
+      "enum": ["task", "note", "clip", "focus_session", "usage_day", "ai_usage", "setting", "shelf_item", "device", "notice_ack"]
+    },
+    "syncRecord": {
+      "type": "object",
+      "required": ["id", "kind", "updatedAt", "deleted", "deviceId", "data"],
+      "properties": {
+        "id": { "$ref": "#/definitions/recordId" },
+        "kind": { "$ref": "#/definitions/recordKind" },
+        "updatedAt": { "$ref": "#/definitions/timestamp" },
+        "deleted": { "type": "boolean" },
+        "deviceId": { "$ref": "#/definitions/deviceId" },
+        "data": { "type": "object" }
+      }
+    },
+    "task": {
+      "type": "object",
+      "properties": {
+        "title": { "type": "string" },
+        "done": { "type": "boolean" },
+        "due": { "type": ["integer", "null"] },
+        "priority": { "enum": ["low", "normal", "high"] }
+      }
+    },
+    "note": {
+      "type": "object",
+      "properties": { "title": { "type": "string" }, "body": { "type": "string" } }
+    },
+    "clip": {
+      "type": "object",
+      "description": "Clipboard history entry. Never contains passwords or concealed pasteboard types.",
+      "properties": { "text": { "type": "string", "maxLength": 8000 }, "source": { "type": "string" } }
+    },
+    "focusSession": {
+      "type": "object",
+      "properties": {
+        "startedAt": { "$ref": "#/definitions/timestamp" },
+        "duration": { "type": "integer", "description": "Seconds" },
+        "label": { "type": "string" },
+        "completed": { "type": "boolean" }
+      }
+    },
+    "usageDay": {
+      "type": "object",
+      "required": ["date"],
+      "properties": {
+        "date": { "type": "string", "description": "YYYY-MM-DD local day" },
+        "activeSeconds": { "type": "integer" },
+        "apps": { "type": "object", "additionalProperties": { "type": "integer" }, "description": "Bundle/app id -> seconds" },
+        "games": { "type": "object", "additionalProperties": { "type": "integer" }, "description": "Game app id -> seconds" },
+        "gameSessions": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "app": { "type": "string" },
+              "startedAt": { "$ref": "#/definitions/timestamp" },
+              "seconds": { "type": "integer" }
+            }
+          }
+        }
+      }
+    },
+    "aiUsage": {
+      "type": "object",
+      "required": ["provider"],
+      "properties": {
+        "provider": { "type": "string", "description": "e.g. codex, claude-code, opencode-go" },
+        "plan": { "type": "string" },
+        "tokensUsed": { "type": "integer" },
+        "tokenLimit": { "type": ["integer", "null"] },
+        "percentUsed": { "type": ["number", "null"] },
+        "resetsAt": { "type": ["integer", "null"] },
+        "balance": { "type": ["number", "null"] },
+        "currency": { "type": ["string", "null"] }
+      }
+    },
+    "setting": { "type": "object", "additionalProperties": true },
+    "shelfItem": {
+      "type": "object",
+      "properties": {
+        "name": { "type": "string" },
+        "size": { "type": "integer" },
+        "kind": { "type": "string" },
+        "addedAt": { "$ref": "#/definitions/timestamp" }
+      }
+    },
+    "device": {
+      "type": "object",
+      "properties": {
+        "name": { "type": "string" },
+        "os": { "enum": ["macos", "linux", "ubuntu-server"] },
+        "lastSeen": { "$ref": "#/definitions/timestamp" },
+        "online": { "type": "boolean" }
+      }
+    },
+    "noticeAck": {
+      "type": "object",
+      "properties": { "noticeId": { "type": "string" } }
+    },
+    "usageSummary": {
+      "type": "object",
+      "description": "Aggregated usage across devices, computed from synced usage_day/ai_usage records.",
+      "properties": {
+        "since": { "type": "string" },
+        "days": { "type": "integer" },
+        "activeHours": { "type": "object", "additionalProperties": { "type": "number" } },
+        "apps": { "type": "object", "additionalProperties": { "type": "integer" } },
+        "games": { "type": "object", "additionalProperties": { "type": "integer" } },
+        "gameSessionCount": { "type": "integer" },
+        "ai": { "type": "array", "items": { "$ref": "#/definitions/aiUsage" } },
+        "perDevice": { "type": "object", "additionalProperties": { "type": "object" } }
+      }
+    }
+  },
+  "type": "object",
+  "properties": {
+    "protocolVersion": { "const": 1 },
+    "syncPushRequest": {
+      "type": "object",
+      "required": ["deviceId", "records"],
+      "properties": {
+        "deviceId": { "$ref": "#/definitions/deviceId" },
+        "records": { "type": "array", "items": { "$ref": "#/definitions/syncRecord" } }
+      }
+    },
+    "syncPullResponse": {
+      "type": "object",
+      "required": ["cursor", "records"],
+      "properties": {
+        "cursor": { "type": "integer" },
+        "records": { "type": "array", "items": { "$ref": "#/definitions/syncRecord" } }
+      }
+    }
+  }
+}

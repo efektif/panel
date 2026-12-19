@@ -1,0 +1,32 @@
+# Planning
+PLAN.md
+
+# Rust
+/server/target/
+/server/releases/
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+
+# Swift / Mac
+/mac/.build/
+/mac/.swiftpm/
+/mac/dist/
+*.xcuserstate
+.DS_Store
+
+# Local data & secrets
+*.token
+*.env
+/server/config.toml
+
+# Release signing keys (never commit)
+*.p12
+*.pem
+*.key
+*.gpg
+*.asc
+*.ed25519
+*.der
+*.priv

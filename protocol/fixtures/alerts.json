@@ -1,0 +1,11 @@
+{
+  "rules": [
+    { "id": "conn-burst", "metric": "newConnPerSec", "threshold": 200, "windowSec": 60, "level": "alert", "title": "Connection burst on server", "body": "New inbound connections spiked to {value}/s from {ips}." },
+    { "id": "req-spike", "metric": "httpRequestsPerSec", "threshold": 500, "windowSec": 60, "level": "warn", "title": "Request spike on server", "body": "HTTP requests hit {value}/s." },
+    { "id": "ssh-fail-burst", "metric": "sshFailuresLastMinute", "threshold": 20, "windowSec": 60, "level": "warn", "title": "SSH login failures", "body": "{value} failed SSH logins in the last minute." },
+    { "id": "high-cpu", "metric": "cpuPercent", "threshold": 90, "windowSec": 60, "level": "warn", "title": "Server CPU high", "body": "CPU at {value}% for over a minute." },
+    { "id": "disk-full", "metric": "diskPercent", "threshold": 90, "windowSec": 60, "level": "alert", "title": "Server disk nearly full", "body": "Root filesystem at {value}%." },
+    { "id": "ai-plan-near-limit", "metric": "aiPercentUsed", "threshold": 85, "windowSec": 0, "level": "warn", "title": "AI plan nearly used up", "body": "{provider} at {value}% of its limit." },
+    { "id": "active-hours-target", "metric": "activeHoursToday", "threshold": 10, "windowSec": 0, "level": "info", "title": "Active hours target reached", "body": "You passed {value}h of active time today." }
+  ]
+}

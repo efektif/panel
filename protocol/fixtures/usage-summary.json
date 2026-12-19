@@ -1,0 +1,16 @@
+{
+  "since": "2026-12-13",
+  "days": 7,
+  "activeHours": { "2026-12-13": 4.2, "2026-12-14": 6.1, "2026-12-15": 5.5, "2026-12-16": 3.8, "2026-12-17": 7.0, "2026-12-18": 6.4, "2026-12-19": 5.1 },
+  "apps": { "com.tinyspeck.slackmacgap": 4200, "com.apple.Terminal": 8100, "kitty": 13200 },
+  "games": { "com.valvesoftware.cs2": 3600, "steam_app_730": 5400 },
+  "gameSessionCount": 4,
+  "ai": [
+    { "provider": "claude-code", "plan": "max", "tokensUsed": 812345, "tokenLimit": 1000000, "percentUsed": 81.2, "resetsAt": 1766038400000, "balance": null, "currency": null },
+    { "provider": "codex", "plan": "plus", "tokensUsed": 340000, "tokenLimit": 500000, "percentUsed": 68.0, "resetsAt": 1766038400000, "balance": null, "currency": null }
+  ],
+  "perDevice": {
+    "macbook-moriz": { "activeHours": 82.0, "gameMinutes": 150 },
+    "omarchy-box": { "activeHours": 21.0, "gameMinutes": 0 }
+  }
+}

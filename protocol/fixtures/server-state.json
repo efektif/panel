@@ -1,0 +1,21 @@
+{
+  "ts": 1766000010000,
+  "hostname": "ubuntu-server",
+  "uptimeSeconds": 921600,
+  "load1": 0.42,
+  "cpuPercent": 12.5,
+  "memPercent": 38.1,
+  "diskPercent": 44.0,
+  "netRxBytesPerSec": 183200.0,
+  "netTxBytesPerSec": 92000.0,
+  "tcpEstablished": 184,
+  "tcpSynRecv": 3,
+  "sockets": 512,
+  "connByIp": { "100.64.0.5": 42, "203.0.113.9": 11 },
+  "sshFailuresLastMinute": 2,
+  "httpRequestsPerSec": 14.2,
+  "httpStatusMix": { "200": 812, "404": 9, "429": 3 },
+  "tailscalePeers": ["macbook-moriz", "omarchy-box"],
+  "topProcesses": [ { "name": "panel-server", "cpu": 1.2, "mem": 1.1 }, { "name": "nginx", "cpu": 0.4, "mem": 0.3 } ],
+  "recentNotices": []
+}

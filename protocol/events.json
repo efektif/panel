@@ -1,0 +1,77 @@
+{
+  "description": "WebSocket and REST event shapes pushed by the panel server.",
+  "events": {
+    "hello": {
+      "type": "object",
+      "required": ["type", "cursor"],
+      "properties": { "type": { "const": "hello" }, "cursor": { "type": "integer" } }
+    },
+    "record.changed": {
+      "type": "object",
+      "required": ["type", "record", "seq"],
+      "properties": {
+        "type": { "const": "record.changed" },
+        "seq": { "type": "integer" },
+        "record": { "$ref": "schema.json#/definitions/syncRecord" }
+      }
+    },
+    "server.state": {
+      "type": "object",
+      "required": ["type", "state"],
+      "properties": {
+        "type": { "const": "server.state" },
+        "state": {
+          "type": "object",
+          "properties": {
+            "ts": { "type": "integer" },
+            "hostname": { "type": "string" },
+            "uptimeSeconds": { "type": "integer" },
+            "load1": { "type": "number" },
+            "cpuPercent": { "type": "number" },
+            "memPercent": { "type": "number" },
+            "diskPercent": { "type": "number" },
+            "netRxBytesPerSec": { "type": "number" },
+            "netTxBytesPerSec": { "type": "number" },
+            "tcpEstablished": { "type": "integer" },
+            "tcpSynRecv": { "type": "integer" },
+            "sockets": { "type": "integer" },
+            "connByIp": { "type": "object", "additionalProperties": { "type": "integer" } },
+            "sshFailuresLastMinute": { "type": "integer" },
+            "httpRequestsPerSec": { "type": ["number", "null"] },
+            "httpStatusMix": { "type": "object", "additionalProperties": { "type": "integer" } },
+            "tailscalePeers": { "type": "array", "items": { "type": "string" } },
+            "topProcesses": {
+              "type": "array",
+              "items": { "type": "object", "properties": { "name": { "type": "string" }, "cpu": { "type": "number" }, "mem": { "type": "number" } } }
+            },
+            "recentNotices": { "type": "array", "items": { "type": "object" } }
+          }
+        }
+      }
+    },
+    "usage.summary": {
+      "type": "object",
+      "required": ["type", "summary"],
+      "properties": { "type": { "const": "usage.summary" }, "summary": { "$ref": "schema.json#/definitions/usageSummary" } }
+    },
+    "notice": {
+      "type": "object",
+      "required": ["type", "notice"],
+      "properties": {
+        "type": { "const": "notice" },
+        "notice": {
+          "type": "object",
+          "required": ["id", "level", "title", "body", "createdAt"],
+          "properties": {
+            "id": { "type": "string" },
+            "level": { "enum": ["info", "warn", "alert"] },
+            "title": { "type": "string" },
+            "body": { "type": "string" },
+            "rule": { "type": ["string", "null"] },
+            "createdAt": { "type": "integer" }
+          }
+        }
+      }
+    }
+  }
+}

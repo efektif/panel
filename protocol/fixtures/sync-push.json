@@ -1,0 +1,14 @@
+{
+  "deviceId": "macbook-moriz",
+  "records": [
+    { "id": "task-1", "kind": "task", "updatedAt": 1766000000000, "deleted": false, "deviceId": "macbook-moriz", "data": { "title": "Ship panel v0", "done": false, "due": null, "priority": "normal" } },
+    { "id": "note-1", "kind": "note", "updatedAt": 1766000001000, "deleted": false, "deviceId": "macbook-moriz", "data": { "title": "Ideas", "body": "pin the panel under the notch" } },
+    { "id": "clip-1", "kind": "clip", "updatedAt": 1766000002000, "deleted": false, "deviceId": "macbook-moriz", "data": { "text": "tailscale status --json", "source": "Terminal" } },
+    { "id": "focus-1", "kind": "focus_session", "updatedAt": 1766000003000, "deleted": false, "deviceId": "macbook-moriz", "data": { "startedAt": 1765996400000, "duration": 1500, "label": "deep work", "completed": true } },
+    { "id": "usage-mac-2026-12-19", "kind": "usage_day", "updatedAt": 1766000004000, "deleted": false, "deviceId": "macbook-moriz", "data": { "date": "2026-12-19", "activeSeconds": 18420, "apps": { "com.tinyspeck.slackmacgap": 4200, "com.apple.Terminal": 8100 }, "games": { "com.valvesoftware.cs2": 3600 }, "gameSessions": [ { "app": "com.valvesoftware.cs2", "startedAt": 1765990000000, "seconds": 3600 } ] } },
+    { "id": "ai-claude-macbook-moriz", "kind": "ai_usage", "updatedAt": 1766000005000, "deleted": false, "deviceId": "macbook-moriz", "data": { "provider": "claude-code", "plan": "max", "tokensUsed": 812345, "tokenLimit": 1000000, "percentUsed": 81.2, "resetsAt": 1766038400000, "balance": null, "currency": null } },
+    { "id": "shelf-1", "kind": "shelf_item", "updatedAt": 1766000006000, "deleted": false, "deviceId": "macbook-moriz", "data": { "name": "screenshot.png", "size": 102400, "kind": "image/png", "addedAt": 1766000006000 } },
+    { "id": "device-macbook-moriz", "kind": "device", "updatedAt": 1766000007000, "deleted": false, "deviceId": "macbook-moriz", "data": { "name": "MacBook Pro", "os": "macos", "lastSeen": 1766000007000, "online": true } },
+    { "id": "ack-n-1", "kind": "notice_ack", "updatedAt": 1766000008000, "deleted": false, "deviceId": "macbook-moriz", "data": { "noticeId": "notice-abc" } }
+  ]
+}
