@@ -25,14 +25,12 @@ final class MediaService: ObservableObject {
     private typealias IsPlayingFn = @convention(c) (DispatchQueue, @escaping @convention(block) (Bool) -> Void) -> Void
     private typealias RegisterFn = @convention(c) (DispatchQueue) -> Void
     private typealias SendCommandFn = @convention(c) (UInt32, UnsafeRawPointer?) -> Bool
-    private typealias SetElapsedFn = @convention(c) (Double) -> Bool
-    private typealias GetAppFn = @convention(c) (DispatchQueue, @escaping @convention(block) (String?) -> Void) -> Void
+    private typealias SetElapsedFn = @convention(c) (Double) -> Void
 
     private var getInfo: GetInfoFn?
     private var getIsPlaying: IsPlayingFn?
     private var sendCommand: SendCommandFn?
     private var setElapsed: SetElapsedFn?
-    private var getApp: GetAppFn?
     private var positionTimer: Timer?
 
     private init() {
@@ -47,7 +45,6 @@ final class MediaService: ObservableObject {
         getIsPlaying = unsafeBitCast(dlsym(h, "MRMediaRemoteGetNowPlayingApplicationIsPlaying"), to: IsPlayingFn.self)
         sendCommand = unsafeBitCast(dlsym(h, "MRMediaRemoteSendCommand"), to: SendCommandFn.self)
         setElapsed = unsafeBitCast(dlsym(h, "MRMediaRemoteSetElapsedTime"), to: SetElapsedFn.self)
-        getApp = unsafeBitCast(dlsym(h, "MRMediaRemoteGetNowPlayingApplicationDisplayName"), to: GetAppFn.self)
         if let register = unsafeBitCast(dlsym(h, "MRMediaRemoteRegisterForNowPlayingNotifications"), to: RegisterFn?.self) {
             register(DispatchQueue.main)
         }
@@ -75,12 +72,6 @@ final class MediaService: ObservableObject {
                 self?.playing = isPlaying
                 self?.model?.nowPlayingPlaying = isPlaying
                 self?.pushToModel()
-            }
-        }
-        getApp?(DispatchQueue.main) { [weak self] name in
-            Task { @MainActor in
-                self?.source = name ?? ""
-                self?.model?.nowPlayingSource = name ?? ""
             }
         }
         // keep elapsed time moving locally between notifications

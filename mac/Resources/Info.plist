@@ -12,6 +12,10 @@
   <key>LSMinimumSystemVersion</key><string>14.0</string>
   <key>LSUIElement</key><true/>
   <key>NSHighResolutionCapable</key><true/>
+  <key>NSAppTransportSecurity</key>
+  <dict>
+    <key>NSAllowsArbitraryLoads</key><true/>
+  </dict>
   <key>NSCalendarsUsageDescription</key><string>Panel shows today's events from your Mac calendar.</string>
   <key>NSAppleEventsUsageDescription</key><string>Panel controls your media players.</string>
   <key>PanelUpdatePublicKey</key><string></string>

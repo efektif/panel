@@ -26,7 +26,8 @@ final class APIClient {
     }
 
     private func request(_ path: String, method: String = "GET", body: [String: Any]? = nil) -> URLRequest {
-        var req = URLRequest(url: baseURL.appendingPathComponent(path))
+        let base = baseURL.absoluteString.hasSuffix("/") ? String(baseURL.absoluteString.dropLast()) : baseURL.absoluteString
+        var req = URLRequest(url: URL(string: base + "/" + path) ?? baseURL)
         req.httpMethod = method
         req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         req.timeoutInterval = 8
