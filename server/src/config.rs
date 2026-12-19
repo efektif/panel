@@ -1,0 +1,104 @@
+use serde::Deserialize;
+use std::path::Path;
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Config {
+    #[serde(default = "default_bind")]
+    pub bind: String,
+    #[serde(default = "default_db")]
+    pub db_path: String,
+    /// sha256 hex of the bearer token(s). Any one matches.
+    #[serde(default)]
+    pub token_hash: String,
+    #[serde(default)]
+    pub token_hashes: Vec<String>,
+    #[serde(default)]
+    pub alerts: AlertConfig,
+    #[serde(default)]
+    pub releases_dir: Option<String>,
+    #[serde(default)]
+    pub nginx_access_log: Option<String>,
+    #[serde(default)]
+    pub auth_log: Option<String>,
+}
+
+fn default_bind() -> String {
+    "127.0.0.1:8787".into()
+}
+fn default_db() -> String {
+    "/var/lib/panel/panel.db".into()
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct AlertConfig {
+    #[serde(default = "d_conn")]
+    pub new_conn_burst: f64,
+    #[serde(default = "d_req")]
+    pub req_spike: f64,
+    #[serde(default = "d_ssh")]
+    pub ssh_fail_burst: u32,
+    #[serde(default = "d_cpu")]
+    pub cpu_percent: f64,
+    #[serde(default = "d_disk")]
+    pub disk_percent: f64,
+    #[serde(default = "d_ai")]
+    pub ai_percent_used: f64,
+    #[serde(default = "d_active")]
+    pub active_hours_target: f64,
+    #[serde(default = "d_debounce")]
+    pub debounce_secs: u64,
+    #[serde(default = "d_keep")]
+    pub keep_notices: usize,
+}
+
+impl Default for AlertConfig {
+    fn default() -> Self {
+        toml::from_str("").unwrap_or(AlertConfig {
+            new_conn_burst: d_conn(),
+            req_spike: d_req(),
+            ssh_fail_burst: d_ssh(),
+            cpu_percent: d_cpu(),
+            disk_percent: d_disk(),
+            ai_percent_used: d_ai(),
+            active_hours_target: d_active(),
+            debounce_secs: d_debounce(),
+            keep_notices: d_keep(),
+        })
+    }
+}
+
+fn d_conn() -> f64 { 200.0 }
+fn d_req() -> f64 { 500.0 }
+fn d_ssh() -> u32 { 20 }
+fn d_cpu() -> f64 { 90.0 }
+fn d_disk() -> f64 { 90.0 }
+fn d_ai() -> f64 { 85.0 }
+fn d_active() -> f64 { 10.0 }
+fn d_debounce() -> u64 { 300 }
+fn d_keep() -> usize { 50 }
+
+impl Config {
+    pub fn load(path: &Path) -> Result<Config, String> {
+        let text = std::fs::read_to_string(path).map_err(|e| format!("read config: {e}"))?;
+        toml::from_str(&text).map_err(|e| format!("parse config: {e}"))
+    }
+
+    pub fn hashes(&self) -> Vec<String> {
+        let mut v = self.token_hashes.clone();
+        if !self.token_hash.is_empty() {
+            v.push(self.token_hash.clone());
+        }
+        v
+    }
+}
+
+pub fn sha256_hex(input: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(input.as_bytes());
+    hex::encode(h.finalize())
+}
+
+pub fn hash_token(token: &str) -> String {
+    sha256_hex(token)
+}
