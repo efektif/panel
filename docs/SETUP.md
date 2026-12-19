@@ -9,21 +9,13 @@ Three machines, one panel:
 ## 1. Ubuntu server
 
 ```sh
-sudo useradd --system --home /var/lib/panel --shell /usr/sbin/nologin panel
-sudo mkdir -p /etc/panel /var/lib/panel /var/lib/panel/releases
-# copy the panel-server binary to /usr/local/bin/panel-server
-sudo cp server/deploy/panel-server.service /etc/systemd/system/
-sudo cp server/config.example.toml /etc/panel/config.toml
-# edit /etc/panel/config.toml: bind = "<tailscale-ip>:8787", token_hash = ...
-sudo systemctl enable --now panel-server
+TOKEN=$(openssl rand -hex 32)
+TOKEN=$TOKEN BIND=<tailscale-ip>:8787 sudo -E scripts/install-server.sh
 ```
+
+`install-server.sh` creates the `panel` user, installs `/usr/local/bin/panel-server`, writes `/etc/panel/config.toml` (bind on the Tailscale IP + token hash), installs and starts `panel-server.service`.
 
 Generate a token and its hash:
-
-```sh
-TOKEN=$(openssl rand -hex 32)
-printf '%s' "$TOKEN" | sha256sum   # put this in token_hash
-```
 
 Binding to the Tailscale IP (or `100.x` interface) means nothing is exposed to the public internet. Confirm with `ss -ltnp | grep 8787`.
 

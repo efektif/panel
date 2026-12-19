@@ -1,0 +1,22 @@
+[Unit]
+Description=Panel sync server and monitor agent
+After=network-online.target tailscaled.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=panel
+Group=panel
+ExecStart=/usr/local/bin/panel-server /etc/panel/config.toml
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/panel
+# Read-only access to /proc, journal, logs is enough for the monitor.
+PrivateTmp=true
+Environment=RUST_LOG=panel_server=info
+
+[Install]
+WantedBy=multi-user.target

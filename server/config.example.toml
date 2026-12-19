@@ -1,0 +1,29 @@
+# /etc/panel/config.toml
+
+# Bind only to the Tailscale interface (100.x.y.z) so nothing is publicly exposed.
+bind = "100.64.0.1:8787"
+
+db_path = "/var/lib/panel/panel.db"
+
+# sha256 hex of the shared bearer token(s). Generate:
+#   TOKEN=$(openssl rand -hex 32)
+#   printf '%s' "$TOKEN" | sha256sum
+token_hash = "REPLACE_WITH_SHA256_HEX"
+
+# Directory served at /releases/* and /appcast.xml (signed client builds).
+releases_dir = "/var/lib/panel/releases"
+
+# Optional log sources for the monitor.
+# nginx_access_log = "/var/log/nginx/access.log"
+# auth_log = "/var/log/auth.log"   # otherwise journalctl -u ssh -u sshd is used
+
+[alerts]
+new_conn_burst = 200.0        # new inbound TCP connections/s
+req_spike = 500.0             # HTTP requests/s (needs nginx_access_log)
+ssh_fail_burst = 20           # failed SSH logins in last 60s
+cpu_percent = 90.0            # sustained 60s average
+disk_percent = 90.0           # sustained 60s average
+ai_percent_used = 85.0        # AI plan percent -> notice
+active_hours_target = 10.0    # hours/day -> notice
+debounce_secs = 300
+keep_notices = 50
