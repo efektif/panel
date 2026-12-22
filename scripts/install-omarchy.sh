@@ -3,7 +3,8 @@
 # Usage: PANEL_SERVER=http://100.x.y.z:8787 PANEL_TOKEN=<token> scripts/install-omarchy.sh
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-PLUGIN_DIR="$HOME/.config/omarchy/plugins/panel"
+PLUGIN_ID="morizkay.panel"
+PLUGIN_DIR="$HOME/.config/omarchy/plugins/$PLUGIN_ID"
 CONF_DIR="$HOME/.config/panel"
 
 mkdir -p "$PLUGIN_DIR" "$CONF_DIR" "$HOME/.local/share/panel" "$HOME/.local/bin"
@@ -44,8 +45,8 @@ fi
 
 if command -v omarchy-shell >/dev/null; then
   omarchy-shell shell rescanPlugins 2>/dev/null || true
-  omarchy plugin enable panel 2>/dev/null || true
-  echo "Rescanned plugins. Add 'panel' to your bar layout in ~/.config/omarchy/shell.json (or drag it in the bar)."
+  omarchy plugin enable "$PLUGIN_ID" 2>/dev/null || true
+  echo "Rescanned plugins. Add '$PLUGIN_ID' to your bar with: omarchy bar put $PLUGIN_ID --section right"
 else
   echo "omarchy-shell not found yet. After installation run: omarchy-shell shell rescanPlugins"
 fi

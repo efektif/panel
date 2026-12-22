@@ -8,6 +8,9 @@ Item {
     property var bar
     property string moduleName
     property var settings
+    property bool popupOpen: false
+
+    function close() { popupOpen = false }
 
     readonly property color fg: bar ? bar.foreground : "#e6e6e6"
     readonly property color bg: bar ? bar.background : "#1b1b1f"
@@ -22,8 +25,10 @@ Item {
     Rectangle {
         id: pill
         anchors.centerIn: parent
-        height: Math.min(root.height - 4, 24)
-        width: row.implicitWidth + 16
+        implicitHeight: Math.min(root.height - 4, 24)
+        implicitWidth: Math.max(24, row.implicitWidth + 16)
+        height: implicitHeight
+        width: implicitWidth
         radius: height / 2
         color: {
             const c = root.bg
@@ -38,8 +43,8 @@ Item {
             spacing: 5
 
             Rectangle {
-                width: 7
-                height: 7
+                implicitWidth: 7
+                implicitHeight: 7
                 radius: 4
                 color: {
                     const s = storeObj
@@ -54,6 +59,7 @@ Item {
             }
 
             Text {
+                textFormat: Text.PlainText
                 visible: storeObj.focusRunning || storeObj.nowStatus === "Playing"
                 text: storeObj.focusRunning
                     ? (Math.floor(storeObj.focusRemaining / 60) + ":" + String(storeObj.focusRemaining % 60).padStart(2, "0"))
@@ -73,8 +79,8 @@ Item {
         acceptedButtons: Qt.LeftButton | Qt.RightButton
         onClicked: function(mouse) {
             if (mouse.button === Qt.LeftButton) {
-                popup.window.visible = !popup.window.visible
-                if (popup.window.visible) storeObj.markNoticesSeen()
+                root.popupOpen = !root.popupOpen
+                if (root.popupOpen) storeObj.markNoticesSeen()
             } else {
                 storeObj.syncNow()
             }

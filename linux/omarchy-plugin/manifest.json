@@ -1,8 +1,19 @@
 {
-  "id": "panel",
+  "schemaVersion": 1,
+  "id": "morizkay.panel",
   "name": "Panel",
   "version": "0.1.0",
+  "author": "morizkay",
   "description": "Living panel for the Omarchy bar: now playing, tasks, focus, usage, this machine, server monitor, shelf.",
   "kinds": ["bar-widget"],
-  "barWidget": "Bar.qml"
+  "entryPoints": {
+    "barWidget": "Bar.qml"
+  },
+  "barWidget": {
+    "displayName": "Panel",
+    "description": "Living panel for the Omarchy bar: now playing, tasks, focus, usage, this machine, server monitor, shelf.",
+    "category": "Tools",
+    "allowMultiple": false,
+    "defaultSection": "right"
+  }
 }

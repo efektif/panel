@@ -3,8 +3,9 @@ import Quickshell.Io
 
 // State + polling sync for the panel. One instance lives in Bar.qml and is shared
 // with the popup. Server is reached over Tailscale (plain HTTP or tailscale serve HTTPS).
-QtObject {
+Item {
     id: store
+    visible: false
 
     // ---- config ----
     property string serverUrl: ""
@@ -40,7 +41,6 @@ QtObject {
     property bool ready: false
 
     signal synced()
-    signal noticesChanged()
 
     Component.onCompleted: {
         configProcess.running = true
@@ -208,11 +208,13 @@ QtObject {
         if (outgoing.length > 0) {
             store.api("POST", "/api/sync/push", { deviceId: store.deviceId, records: outgoing }, function(resp) {
                 const rejected = (resp && resp.rejected) || []
-                for (const id in store.dirty) {
-                    if (rejected.indexOf(id) === -1) {
-                        delete store.dirty[id]
-                    } else {
-                        delete store.dirty[id]
+                for (const sent of outgoing) {
+                    const cur = store.records[sent.id]
+                    if (cur && cur.updatedAt === sent.updatedAt) {
+                        delete store.dirty[sent.id]
+                        cur._dirty = false
+                    }
+                    if (rejected.indexOf(sent.id) !== -1) {
                         store.cursor = 0 // refetch winner
                     }
                 }
