@@ -29,6 +29,16 @@ omarchy plugin validate linux/omarchy-plugin
 
 `mac/Sources/PanelCore` holds the protocol types, HTTP client, merge rule, focus timer, lyrics parser and city list without any Apple framework. `mac/Sources/Panel` is the app. The Omarchy plugin keeps the same helpers in `linux/omarchy-plugin/lib/`, one shared `Store.qml`, and one file per page. Change a rule in both.
 
+## Quick capture shortcut
+
+Press `C` in the open panel to type a task or note. On Omarchy, bind a key to the same field from anywhere:
+
+```lua
+o.bind("SUPER + ALT + N", "Add task or note", "omarchy-shell morizkay.panel capture")
+```
+
+On macOS, use Add Task or Note in the menu bar.
+
 ## Protocol changes
 
 Use the [HTTP and WebSocket contract](PROTOCOL.md) and the JSON schemas under `protocol/`. Keep the HTTP, WebSocket and polling paths compatible with existing clients. Update fixtures when changing a wire shape.
