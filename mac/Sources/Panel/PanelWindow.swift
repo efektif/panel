@@ -1,57 +1,71 @@
 import AppKit
+import Carbon.HIToolbox
+import Combine
+import QuartzCore
 import SwiftUI
 
 struct DesktopGeometry: Equatable {
-    var screenFrame: NSRect = .zero
+    var screen: NSRect = .zero
     var topInset: CGFloat = 0
     var notchWidth: CGFloat = 0
-    var hasNotch: Bool = false
 
+    static let gap: CGFloat = 6
+    static let expandedSize = NSSize(width: 460, height: 520)
+
+    @MainActor
     static func current() -> DesktopGeometry {
-        let screen = NSScreen.main ?? NSScreen.screens.first
-        guard let screen else { return DesktopGeometry() }
-        let frame = screen.frame
-        let inset = screen.safeAreaInsets.top
+        guard let screen = NSScreen.main ?? NSScreen.screens.first else { return DesktopGeometry() }
         var notch: CGFloat = 0
-        var has = false
-        if inset > 0, let left = screen.auxiliaryTopLeftArea, let right = screen.auxiliaryTopRightArea {
-            notch = max(0, frame.width - left.width - right.width)
-            has = notch > 40
+        if screen.safeAreaInsets.top > 0, let left = screen.auxiliaryTopLeftArea, let right = screen.auxiliaryTopRightArea {
+            notch = max(0, screen.frame.width - left.width - right.width)
         }
-        return DesktopGeometry(screenFrame: frame, topInset: inset, notchWidth: notch, hasNotch: has)
+        return DesktopGeometry(screen: screen.frame, topInset: screen.safeAreaInsets.top, notchWidth: notch > 40 ? notch : 0)
     }
 
-    /// Frame of the panel window for a given expanded state.
-    func windowFrame(expanded: Bool) -> NSRect {
-        let maxY = screenFrame.maxY
-        if expanded {
-            let h: CGFloat = hasNotch ? topInset + 520 : 520
-            let w: CGFloat = 460
-            let y = hasNotch ? maxY - h : maxY - 8 - h
-            return NSRect(x: screenFrame.midX - w / 2, y: y, width: w, height: h)
+    /// Joined to the notch, unless there is none or the Pill style floats free of it.
+    func attached(_ style: PanelStyle) -> Bool { notchWidth > 0 && style != .pill }
+
+    /// One fixed width for each kind of content, so a ticking value never moves the edges.
+    static func side(_ live: Live) -> CGFloat {
+        switch live {
+        case .none: return 0
+        case .music: return 34
+        case .focus, .alert: return 62
+        case .prayer: return 92
         }
-        if hasNotch {
-            let w = max(notchWidth + 110, 190)
-            let h = max(topInset, 24)
-            return NSRect(x: screenFrame.midX - w / 2, y: maxY - h, width: w, height: h)
+    }
+
+    private static func floatingWidth(_ live: Live, _ style: PanelStyle) -> CGFloat {
+        switch live {
+        case .none: return 44
+        case .music: return style == .minimal ? 44 : 220
+        case .focus, .alert: return 104
+        case .prayer: return 140
         }
-        let w: CGFloat = 190
-        let h: CGFloat = 32
-        return NSRect(x: screenFrame.midX - w / 2, y: maxY - 8 - h, width: w, height: h)
+    }
+
+    func frame(expanded: Bool, live: Live, style: PanelStyle) -> NSRect {
+        let joined = attached(style)
+        var size = Self.expandedSize
+        if expanded { if joined { size.height += topInset } }
+        else if joined {
+            // Classic and Glass always leave an edge to find; Minimal hides in the notch.
+            let side = max(Self.side(live), style == .minimal ? 0 : 12)
+            size = NSSize(width: notchWidth + side * 2, height: max(topInset, 24))
+        } else { size = NSSize(width: Self.floatingWidth(live, style), height: 28) }
+        let drop = joined ? 0 : topInset + Self.gap
+        return NSRect(x: (screen.midX - size.width / 2).rounded(), y: screen.maxY - drop - size.height, width: size.width, height: size.height)
     }
 }
 
 final class PanelWindow: NSPanel {
-    override var canBecomeKey: Bool { true }
+    /// Only an open panel takes the keyboard.
+    var acceptsKeys = false
+    override var canBecomeKey: Bool { acceptsKeys }
     override var canBecomeMain: Bool { false }
 
     init() {
-        super.init(
-            contentRect: NSRect(x: 0, y: 0, width: 200, height: 40),
-            styleMask: [.borderless, .nonactivatingPanel],
-            backing: .buffered,
-            defer: false
-        )
+        super.init(contentRect: NSRect(x: 0, y: 0, width: 200, height: 40), styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         isFloatingPanel = true
         level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.statusWindow)) + 1)
         collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
@@ -60,91 +74,100 @@ final class PanelWindow: NSPanel {
         hasShadow = false
         hidesOnDeactivate = false
         isMovable = false
-        isMovableByWindowBackground = false
         acceptsMouseMovedEvents = true
         isReleasedWhenClosed = false
-        titleVisibility = .hidden
-        titlebarAppearsTransparent = true
         animationBehavior = .none
     }
 
-    override func cancelOperation(_ sender: Any?) {
-        NotificationCenter.default.post(name: .panelEscape, object: nil)
-    }
-}
-
-extension Notification.Name {
-    static let panelEscape = Notification.Name("panel.escape")
+    var isTyping: Bool { firstResponder is NSText }
 }
 
 @MainActor
 final class PanelWindowController {
-    let panel: PanelWindow
-    let model: PanelModel
-    private var expandObserver: AnyCancellable?
-    private var pageObserver: AnyCancellable?
-    private var outsideMonitor: Any?
-    private var escMonitor: Any?
-    private var screenObserver: Any?
+    let panel = PanelWindow()
+    private let model: PanelModel
+    private var watching: Set<AnyCancellable> = []
+    private var monitors: [Any?] = []
+    private var hotKey: HotKey?
 
     init(model: PanelModel) {
         self.model = model
-        self.panel = PanelWindow()
-        let hosting = NSHostingView(rootView: RootView(model: model))
-        hosting.wantsLayer = true
-        panel.contentView = hosting
-        model.geometry = DesktopGeometry.current()
-        applyFrame(animated: false)
+        model.geometry = .current()
+        model.isKey = { [weak panel] in panel?.isKeyWindow ?? false }
+        panel.contentView = NSHostingView(rootView: RootView(model: model))
+        panel.setAccessibilityLabel("Panel")
+        place(animated: false)
 
-        expandObserver = model.$expanded.sink { [weak self] _ in
-            Task { @MainActor in self?.applyFrame(animated: true) }
-        }
-        pageObserver = model.$page.sink { [weak self] _ in
-            Task { @MainActor in self?.applyFrame(animated: true) }
-        }
-        outsideMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
-            Task { @MainActor in
-                guard let self else { return }
-                if self.model.expanded && !self.panel.frame.contains(NSEvent.mouseLocation) {
-                    self.model.collapse()
-                }
-            }
-        }
-        escMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            if event.keyCode == 53, self?.model.expanded == true {
-                self?.model.collapse()
-                return nil
-            }
-            return event
-        }
-        screenObserver = NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in
-            Task { @MainActor in
-                guard let self else { return }
-                self.model.geometry = DesktopGeometry.current()
-                self.applyFrame(animated: false)
-            }
-        }
-        NotificationCenter.default.addObserver(forName: .panelEscape, object: nil, queue: .main) { [weak self] _ in
+        model.$expanded.dropFirst().removeDuplicates().receive(on: RunLoop.main).sink { [weak self] in self?.expandedChanged($0) }.store(in: &watching)
+        model.$live.dropFirst().receive(on: RunLoop.main).sink { [weak self] _ in self?.place(animated: true) }.store(in: &watching)
+        model.$style.dropFirst().receive(on: RunLoop.main).sink { [weak self] _ in self?.place(animated: true) }.store(in: &watching)
+        NotificationCenter.default.publisher(for: NSApplication.didChangeScreenParametersNotification).receive(on: RunLoop.main).sink { [weak self] _ in
+            self?.model.geometry = .current()
+            self?.place(animated: false)
+        }.store(in: &watching)
+
+        monitors.append(NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
             Task { @MainActor in self?.model.collapse() }
+        })
+        monitors.append(NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            MainActor.assumeIsolated {
+                guard let self, event.window === self.panel, self.model.expanded else { return event }
+                let typing = self.panel.isTyping
+                if self.model.handleKey(event, typing: typing) { return nil }
+                // Escape leaves the field; the next one closes the panel.
+                if typing && event.keyCode == 53 { self.panel.makeFirstResponder(nil); return nil }
+                return event
+            }
+        })
+        hotKey = HotKey { [weak self] in
+            guard let self else { return }
+            self.model.toggle()
+            if self.model.expanded { self.takeKeyboard() }
         }
         panel.orderFrontRegardless()
     }
 
-    func applyFrame(animated: Bool) {
-        let geo = DesktopGeometry.current()
-        if model.geometry != geo { model.geometry = geo }
-        let target = geo.windowFrame(expanded: model.expanded)
-        if animated {
-            NSAnimationContext.runAnimationGroup { ctx in
-                ctx.duration = 0.22
-                ctx.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
-                panel.animator().setFrame(target, display: true)
-            }
-        } else {
-            panel.setFrame(target, display: true)
+    private func expandedChanged(_ expanded: Bool) {
+        panel.acceptsKeys = expanded
+        if !expanded && panel.isKeyWindow {
+            // Hands the keyboard back to the app that had it.
+            panel.makeFirstResponder(nil)
+            panel.orderOut(nil)
+            panel.orderFrontRegardless()
+        }
+        place(animated: true)
+    }
+
+    func takeKeyboard() {
+        panel.acceptsKeys = true
+        panel.makeKeyAndOrderFront(nil)
+    }
+
+    private func place(animated: Bool) {
+        let target = model.geometry.frame(expanded: model.expanded, live: model.live, style: model.style)
+        guard animated, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { panel.setFrame(target, display: true); return }
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = model.expanded ? 0.2 : 0.14
+            context.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            panel.animator().setFrame(target, display: true)
         }
     }
 }
 
-import Combine
-import QuartzCore
+/// Control-Option-P from anywhere. Needs no accessibility permission.
+@MainActor
+final class HotKey {
+    private static var action: () -> Void = {}
+    private var key: EventHotKeyRef?
+
+    init(_ action: @escaping () -> Void) {
+        Self.action = action
+        var pressed = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
+        InstallEventHandler(GetApplicationEventTarget(), { _, _, _ in
+            Task { @MainActor in HotKey.action() }
+            return noErr
+        }, 1, &pressed, nil, nil)
+        let id = EventHotKeyID(signature: OSType(0x504E_4C31), id: 1)
+        RegisterEventHotKey(UInt32(kVK_ANSI_P), UInt32(controlKey | optionKey), id, GetApplicationEventTarget(), 0, &key)
+    }
+}

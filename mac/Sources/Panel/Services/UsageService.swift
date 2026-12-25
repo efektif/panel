@@ -1,6 +1,7 @@
 import AppKit
 import Combine
 import Foundation
+import PanelCore
 
 struct UsageDayData {
     var date: String
@@ -50,7 +51,7 @@ final class UsageService: ObservableObject {
     }
 
     private func tick() {
-        guard let sync else { return }
+        guard sync != nil else { return }
         let todayStr = UsageService.dateString(Date())
         if today.date != todayStr {
             today = UsageDayData(date: todayStr)
@@ -71,7 +72,7 @@ final class UsageService: ObservableObject {
             today.games[key, default: 0] += 1
             if currentGameSession?.app != key {
                 closeGameSession()
-                currentGameSession = (key, sync.nowMs())
+                currentGameSession = (key, nowMs())
             }
         } else if currentGameSession?.app != key {
             closeGameSession()

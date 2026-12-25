@@ -1,9 +1,11 @@
 import AppKit
-import SwiftUI
 import Combine
+import PanelCore
+import SwiftUI
 
 @main
 struct PanelMain {
+    @MainActor
     static func main() {
         let app = NSApplication.shared
         let delegate = AppDelegate()
@@ -15,16 +17,15 @@ struct PanelMain {
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
-    private var store: Store!
-    private var sync: SyncManager!
     private var model: PanelModel!
-    private var windowController: PanelWindowController!
+    private var window: PanelWindowController!
+    private var clipboard: ClipboardService!
     private var statusItem: NSStatusItem!
-    private var cancellables: Set<AnyCancellable> = []
-    private var tickTimer: Timer?
-    private var servicesStarted = false
+    private var syncState: NSMenuItem!
+    private var watching: Set<AnyCancellable> = []
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        let store: Store
         do {
             store = try Store()
         } catch {
@@ -32,82 +33,72 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             NSApp.terminate(nil)
             return
         }
-        sync = SyncManager(store: store)
-        model = PanelModel(store: store, sync: sync)
-        sync.onChange = { [weak self] in
-            self?.model.loadFocusState()
-            self?.model.objectWillChange.send()
-        }
-        model.loadFocusState()
-        windowController = PanelWindowController(model: model)
-        setupStatusItem()
-
-        sync.$connected.receive(on: RunLoop.main).sink { [weak self] connected in
-            self?.updateStatusItem(connected: connected)
-        }.store(in: &cancellables)
-
+        let sync = SyncManager(store: store)
+        let media = MediaService()
+        media.sync = sync
+        model = PanelModel(sync: sync, workspace: Workspace(sync: sync, media: media), media: media)
+        window = PanelWindowController(model: model)
+        clipboard = ClipboardService(sync: sync)
+        setUpMenus()
+        sync.$link.receive(on: RunLoop.main).sink { [weak self] in self?.show($0) }.store(in: &watching)
         sync.start()
-        startTicks()
-        startServices()
+        SystemStatsService.shared.start()
+        UsageService.shared.start(sync: sync)
+        AIUsageService.shared.start(sync: sync)
+        UpdateService.shared.startBackgroundChecks()
     }
 
-    private func startTicks() {
-        tickTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
-            Task { @MainActor in
-                self?.model.tickFocus()
-            }
-        }
-    }
+    private func setUpMenus() {
+        // Never seen in a menu bar, but it is what makes Copy, Paste and Undo
+        // work in the panel's text fields.
+        let edit = NSMenu(title: "Edit")
+        edit.addItem(withTitle: "Undo", action: Selector(("undo:")), keyEquivalent: "z")
+        edit.addItem(withTitle: "Redo", action: Selector(("redo:")), keyEquivalent: "Z")
+        edit.addItem(withTitle: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        edit.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        edit.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        edit.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        let editItem = NSMenuItem()
+        editItem.submenu = edit
+        let main = NSMenu()
+        main.addItem(NSMenuItem())
+        main.addItem(editItem)
+        NSApp.mainMenu = main
 
-    /// M4: now playing, usage, system stats, clipboard, shelf watcher.
-    private func startServices() {
-        guard !servicesStarted else { return }
-        servicesStarted = true
-        ServicesHub.shared.start(model: model, sync: sync)
-    }
-
-    private func setupStatusItem() {
-        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-        if let button = statusItem.button {
-            button.image = NSImage(systemSymbolName: "capsule.fill", accessibilityDescription: "Panel")
-        }
+        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        statusItem.button?.image = NSImage(systemSymbolName: "capsule.fill", accessibilityDescription: "Panel")
         let menu = NSMenu()
-        menu.addItem(NSMenuItem(title: "Open Panel", action: #selector(openPanel), keyEquivalent: ""))
-        menu.addItem(NSMenuItem(title: "Collapse", action: #selector(collapsePanel), keyEquivalent: ""))
-        menu.addItem(.separator())
-        let syncItem = NSMenuItem(title: "Offline", action: nil, keyEquivalent: "")
-        syncItem.isEnabled = false
-        syncItem.identifier = NSUserInterfaceItemIdentifier("syncState")
-        menu.addItem(syncItem)
-        let updates = NSMenuItem(title: "Check for Updates…", action: #selector(checkForUpdates), keyEquivalent: "")
-        menu.addItem(updates)
-        menu.addItem(.separator())
-        menu.addItem(NSMenuItem(title: "Quit Panel", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
-        for item in menu.items where item.action != nil {
+        func add(_ title: String, _ action: Selector, _ key: String = "", _ modifiers: NSEvent.ModifierFlags = .command) {
+            let item = menu.addItem(withTitle: title, action: action, keyEquivalent: key)
+            item.keyEquivalentModifierMask = modifiers
             item.target = self
         }
+        add("Open Panel", #selector(openPanel), "p", [.control, .option])
+        add("Start or Pause Focus", #selector(toggleFocus))
+        menu.addItem(.separator())
+        syncState = menu.addItem(withTitle: "Connecting…", action: nil, keyEquivalent: "")
+        add("Sync Now", #selector(syncNow))
+        add("Settings…", #selector(openSettings), ",")
+        add("Check for Updates…", #selector(checkForUpdates))
+        menu.addItem(.separator())
+        menu.addItem(withTitle: "Quit Panel", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         statusItem.menu = menu
-        updateStatusItem(connected: false)
     }
 
-    private func updateStatusItem(connected: Bool) {
-        guard let menu = statusItem.menu else { return }
-        if let item = menu.items.first(where: { $0.identifier?.rawValue == "syncState" }) {
-            item.title = connected ? "Connected" : "Offline"
+    private func show(_ link: SyncManager.Link) {
+        switch link {
+        case .online: syncState.title = "Connected"
+        case .connecting: syncState.title = "Connecting…"
+        case .offline: syncState.title = "Offline. Changes are kept here."
+        case .unauthorized: syncState.title = "The server refused the token"
+        case .setup: syncState.title = "Not connected to a server"
         }
-        statusItem.button?.appearsDisabled = !connected
+        statusItem.button?.appearsDisabled = link == .offline || link == .unauthorized || link == .setup
     }
 
-    @objc private func openPanel() {
-        model.pinned = true
-        model.expand()
-    }
-
-    @objc private func collapsePanel() {
-        model.collapse()
-    }
-
-    @objc private func checkForUpdates() {
-        UpdateService.shared.checkForUpdates()
-    }
+    @objc private func openPanel() { model.open(); window.takeKeyboard() }
+    @objc private func openSettings() { model.open(.settings); window.takeKeyboard() }
+    @objc private func toggleFocus() { model.workspace.toggleFocus() }
+    @objc private func syncNow() { model.sync.retryNow() }
+    @objc private func checkForUpdates() { UpdateService.shared.checkForUpdates() }
 }

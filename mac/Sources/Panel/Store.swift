@@ -1,66 +1,6 @@
 import Foundation
+import PanelCore
 import SQLite3
-
-struct SyncRecord: Identifiable, Equatable {
-    var id: String
-    var kind: String
-    var updatedAt: Int64
-    var deleted: Bool
-    var deviceId: String
-    var data: [String: Any]
-
-    static func == (a: SyncRecord, b: SyncRecord) -> Bool {
-        a.id == b.id && a.updatedAt == b.updatedAt && a.deleted == b.deleted
-            && (a.data as NSDictionary).isEqual(to: b.data)
-    }
-
-    func jsonObject() -> [String: Any] {
-        [
-            "id": id,
-            "kind": kind,
-            "updatedAt": updatedAt,
-            "deleted": deleted,
-            "deviceId": deviceId,
-            "data": data,
-        ]
-    }
-
-    static func from(_ obj: [String: Any]) -> SyncRecord? {
-        guard let id = obj["id"] as? String,
-              let kind = obj["kind"] as? String,
-              let updatedAt = (obj["updatedAt"] as? NSNumber)?.int64Value,
-              let deviceId = obj["deviceId"] as? String else { return nil }
-        return SyncRecord(
-            id: id,
-            kind: kind,
-            updatedAt: updatedAt,
-            deleted: (obj["deleted"] as? Bool) ?? false,
-            deviceId: deviceId,
-            data: (obj["data"] as? [String: Any]) ?? [:]
-        )
-    }
-}
-
-struct Notice: Identifiable, Equatable {
-    var id: String
-    var level: String
-    var title: String
-    var body: String
-    var rule: String?
-    var createdAt: Int64
-
-    static func from(_ obj: [String: Any]) -> Notice? {
-        guard let id = obj["id"] as? String, let title = obj["title"] as? String else { return nil }
-        return Notice(
-            id: id,
-            level: (obj["level"] as? String) ?? "info",
-            title: title,
-            body: (obj["body"] as? String) ?? "",
-            rule: obj["rule"] as? String,
-            createdAt: (obj["createdAt"] as? NSNumber)?.int64Value ?? 0
-        )
-    }
-}
 
 /// Local SQLite store: records + dirty queue + cursor + notices.
 final class Store {
@@ -107,34 +47,17 @@ final class Store {
     // MARK: records
 
     func upsert(_ r: SyncRecord, dirty: Bool) {
-        queue.sync {
-            let sql = """
-            INSERT INTO records(id, kind, updated_at, deleted, device_id, data, dirty)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(id) DO UPDATE SET kind=excluded.kind, updated_at=excluded.updated_at,
-                deleted=excluded.deleted, device_id=excluded.device_id, data=excluded.data, dirty=excluded.dirty
-            """
-            var stmt: OpaquePointer?
-            sqlite3_prepare_v2(db, sql, -1, &stmt, nil)
-            sqlite3_bind_text(stmt, 1, r.id, -1, unsafeBitCast(-1, to: sqlite3_destructor_type.self))
-            sqlite3_bind_text(stmt, 2, r.kind, -1, unsafeBitCast(-1, to: sqlite3_destructor_type.self))
-            sqlite3_bind_int64(stmt, 3, r.updatedAt)
-            sqlite3_bind_int(stmt, 4, r.deleted ? 1 : 0)
-            sqlite3_bind_text(stmt, 5, r.deviceId, -1, unsafeBitCast(-1, to: sqlite3_destructor_type.self))
-            sqlite3_bind_text(stmt, 6, jsonString(r.data), -1, unsafeBitCast(-1, to: sqlite3_destructor_type.self))
-            sqlite3_bind_int(stmt, 7, dirty ? 1 : 0)
-            sqlite3_step(stmt)
-            sqlite3_finalize(stmt)
-        }
+        queue.sync { storeLocked(r, dirty: dirty) }
     }
 
-    /// Merge a server-side record only if it is newer than what we hold (LWW).
-    func mergeFromServer(_ r: SyncRecord) {
+    /// Takes a server-side record when it wins over what is held here.
+    @discardableResult
+    func mergeFromServer(_ r: SyncRecord) -> Bool {
         queue.sync {
-            let existing = recordLocked(id: r.id)
-            if let old = existing, old.updatedAt > r.updatedAt || (old.updatedAt == r.updatedAt && old.deviceId >= r.deviceId) { return }
-            if (existing?.dirty ?? 0) == 1 { return }
+            let held = recordLocked(id: r.id).map { (updatedAt: $0.updatedAt, deviceId: $0.deviceId, dirty: $0.dirty == 1) }
+            guard SyncRecord.serverWins(r, over: held) else { return false }
             storeLocked(r, dirty: false)
+            return true
         }
     }
 
@@ -200,12 +123,14 @@ final class Store {
         readRecords("SELECT id, kind, updated_at, deleted, device_id, data FROM records WHERE dirty=1 ORDER BY updated_at ASC LIMIT \(limit)")
     }
 
-    func clearDirty(ids: [String]) {
+    /// Marks what was sent as sent. An edit made meanwhile has a newer time and stays queued.
+    func clearDirty(_ sent: [SyncRecord]) {
         queue.sync {
-            for id in ids {
+            for r in sent {
                 var stmt: OpaquePointer?
-                sqlite3_prepare_v2(db, "UPDATE records SET dirty=0 WHERE id=?", -1, &stmt, nil)
-                sqlite3_bind_text(stmt, 1, id, -1, unsafeBitCast(-1, to: sqlite3_destructor_type.self))
+                sqlite3_prepare_v2(db, "UPDATE records SET dirty=0 WHERE id=? AND updated_at=?", -1, &stmt, nil)
+                sqlite3_bind_text(stmt, 1, r.id, -1, unsafeBitCast(-1, to: sqlite3_destructor_type.self))
+                sqlite3_bind_int64(stmt, 2, r.updatedAt)
                 sqlite3_step(stmt)
                 sqlite3_finalize(stmt)
             }
@@ -274,10 +199,10 @@ final class Store {
         }
     }
 
-    func notices(limit: Int = 50) -> [Notice] {
+    func notices(limit: Int = 50, unseenOnly: Bool = false) -> [Notice] {
         queue.sync {
             var stmt: OpaquePointer?
-            sqlite3_prepare_v2(db, "SELECT id, level, title, body, rule, created_at FROM notices ORDER BY created_at DESC LIMIT \(limit)", -1, &stmt, nil)
+            sqlite3_prepare_v2(db, "SELECT id, level, title, body, rule, created_at FROM notices\(unseenOnly ? " WHERE seen=0" : "") ORDER BY created_at DESC LIMIT \(limit)", -1, &stmt, nil)
             var out: [Notice] = []
             while sqlite3_step(stmt) == SQLITE_ROW {
                 out.append(Notice(
@@ -297,15 +222,6 @@ final class Store {
     func markAllNoticesSeen() {
         queue.sync {
             _ = sqlite3_exec(db, "UPDATE notices SET seen=1", nil, nil, nil)
-        }
-    }
-
-    func unseenNoticeCount() -> Int {
-        queue.sync {
-            var stmt: OpaquePointer?
-            sqlite3_prepare_v2(db, "SELECT COUNT(*) FROM notices WHERE seen=0", -1, &stmt, nil)
-            defer { sqlite3_finalize(stmt) }
-            return sqlite3_step(stmt) == SQLITE_ROW ? Int(sqlite3_column_int(stmt, 0)) : 0
         }
     }
 }

@@ -1,5 +1,6 @@
 import Combine
 import Foundation
+import PanelCore
 
 /// Best-effort AI plan usage read from local tool files (Codex, Claude Code, OpenCode),
 /// saved as `ai_usage` records. Formats vary per tool, so parsing is alias-based:

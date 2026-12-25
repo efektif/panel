@@ -1,231 +1,198 @@
 import AppKit
+import PanelCore
 import SwiftUI
-import Combine
-
-struct PanelBackground: Shape {
-    let hasNotch: Bool
-    let expanded: Bool
-    let isPill: Bool
-
-    func path(in rect: CGRect) -> Path {
-        let topRadius: CGFloat = hasNotch && expanded ? 0 : (expanded ? 22 : (isPill ? 14 : 16))
-        let bottomRadius: CGFloat = expanded ? 22 : 16
-        return UnevenRoundedRectangle(
-            topLeadingRadius: topRadius,
-            bottomLeadingRadius: bottomRadius,
-            bottomTrailingRadius: bottomRadius,
-            topTrailingRadius: topRadius,
-            style: .continuous
-        ).path(in: rect)
-    }
-}
 
 struct RootView: View {
     @ObservedObject var model: PanelModel
+    @Environment(\.accessibilityReduceTransparency) private var solid
+    @State private var dropping = false
+
+    private var joined: Bool { model.geometry.attached(model.style) }
+
+    private var outline: UnevenRoundedRectangle {
+        let bottom: CGFloat = model.expanded ? 20 : 12
+        let top: CGFloat = joined ? 0 : model.expanded ? 20 : 14
+        return UnevenRoundedRectangle(topLeadingRadius: top, bottomLeadingRadius: joined ? bottom : top, bottomTrailingRadius: joined ? bottom : top, topTrailingRadius: top, style: .continuous)
+    }
 
     var body: some View {
-        let geo = model.geometry
         Group {
             if model.expanded {
-                ExpandedView(model: model)
-                    .padding(.top, geo.hasNotch ? geo.topInset : 0)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+                ExpandedView(model: model).padding(.top, joined ? model.geometry.topInset : 0)
             } else {
-                RestingView(model: model)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                Button { model.open() } label: { RestingView(model: model).contentShape(Rectangle()) }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Open Panel")
             }
         }
-        .background(
-            PanelBackground(hasNotch: geo.hasNotch, expanded: model.expanded, isPill: geo.hasNotch)
-                .fill(Color.black)
-        )
-        .clipShape(
-            PanelBackground(hasNotch: geo.hasNotch, expanded: model.expanded, isPill: geo.hasNotch)
-        )
-        .overlay(
-            PanelBackground(hasNotch: geo.hasNotch, expanded: model.expanded, isPill: geo.hasNotch)
-                .stroke(Color.white.opacity(model.expanded ? 0.10 : 0.06), lineWidth: 0.5)
-        )
-        .contentShape(Rectangle())
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background { surface }
+        .clipShape(outline)
+        .overlay {
+            if dropping { outline.stroke(Ink.text, lineWidth: 2) }
+            else if model.style != .minimal || model.expanded { outline.stroke(Ink.line, lineWidth: 1) }
+        }
+        .environment(\.colorScheme, .dark)
         .onHover { model.hoverChanged($0) }
-        .onTapGesture { model.togglePinned() }
+        // Files can be dropped on the panel in any state.
+        .dropDestination(for: URL.self) { urls, _ in
+            let files = urls.filter(\.isFileURL)
+            if !files.isEmpty { model.workspace.upload(files) }
+            return !files.isEmpty
+        } isTargeted: { over in
+            dropping = over
+            if over { model.dragEntered() }
+        }
+    }
+
+    @ViewBuilder private var surface: some View {
+        if model.style == .glass && !solid {
+            // Dark enough that text keeps its contrast over a white window.
+            ZStack {
+                Rectangle().fill(.ultraThinMaterial)
+                Color.black.opacity(0.62)
+            }
+        } else { Color.black }
     }
 }
 
+/// The closed panel: one glyph and, at most, a few words.
 struct RestingView: View {
     @ObservedObject var model: PanelModel
 
-    var body: some View {
-        let geo = model.geometry
-        if geo.hasNotch {
-            let side = (geo.windowFrame(expanded: false).width - geo.notchWidth) / 2
-            HStack(spacing: 0) {
-                HStack(spacing: 4) {
-                    if model.nowPlayingPlaying {
-                        Image(systemName: "waveform")
-                            .font(.system(size: 11, weight: .semibold))
-                            .foregroundStyle(Color.white.opacity(0.85))
-                            .symbolEffect(.variableColor.iterative, options: .repeating)
-                    }
-                    if model.hasServerAlert {
-                        Circle().fill(Color.red).frame(width: 6, height: 6)
-                    }
-                }
-                .frame(width: side, alignment: .center)
-
-                Spacer(minLength: geo.notchWidth).frame(width: geo.notchWidth)
-
-                HStack(spacing: 4) {
-                    if model.focusRunning {
-                        Text(focusClock)
-                            .font(.system(size: 11, weight: .semibold, design: .rounded))
-                            .monospacedDigit()
-                            .foregroundStyle(Color.white.opacity(0.9))
-                    } else if !model.latestAlertTitle.isEmpty {
-                        Image(systemName: "bell.fill")
-                            .font(.system(size: 10))
-                            .foregroundStyle(model.hasServerAlert ? Color.red : Color.orange)
-                    }
-                }
-                .frame(width: side, alignment: .center)
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-        } else {
-            HStack(spacing: 6) {
-                if model.nowPlayingPlaying {
-                    Image(systemName: "waveform")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(.white.opacity(0.9))
-                }
-                if model.focusRunning {
-                    Text(focusClock)
-                        .font(.system(size: 12, weight: .semibold, design: .rounded))
-                        .monospacedDigit()
-                        .foregroundStyle(.white)
-                } else if !model.nowPlayingTitle.isEmpty {
-                    Text(model.nowPlayingTitle)
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(.white.opacity(0.9))
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                } else {
-                    Text("Panel")
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(.white.opacity(0.85))
-                }
-                if model.hasServerAlert {
-                    Circle().fill(Color.red).frame(width: 6, height: 6)
-                } else if model.latestAlert != nil {
-                    Circle().fill(Color.orange).frame(width: 6, height: 6)
-                }
-            }
-            .padding(.horizontal, 14)
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+    private var glyph: String {
+        switch model.live {
+        case .none: return ""
+        case .music: return "music.note"
+        case .prayer: return "moon.stars"
+        case .alert: return "exclamationmark.circle"
+        case .focus: return model.workspace.timer.state.running ? (model.workspace.timer.state.mode == .focus ? "timer" : "cup.and.saucer") : "pause.fill"
         }
     }
 
-    private var focusClock: String {
-        let m = model.focusRemaining / 60
-        let s = model.focusRemaining % 60
-        return String(format: "%d:%02d", m, s)
+    private var words: String {
+        switch model.live {
+        case .none: return ""
+        case .music: return model.style == .minimal ? "" : Format.oneLine(model.media.track.title)
+        case .prayer: return model.nextPrayer.map { "\($0.label) \(Format.until($0.at - model.now))" } ?? ""
+        case .alert: return model.geometry.attached(model.style) ? "\(model.alerts.count)" : model.alerts.count == 1 ? "1 alert" : "\(model.alerts.count) alerts"
+        case .focus: return Format.clock(model.workspace.focusSeconds)
+        }
     }
-}
 
-extension PanelModel {
-    var latestAlertTitle: String { sync.notices.first?.title ?? "" }
+    private var ink: Color { model.live == .alert ? Ink.level(model.alerts.contains { $0.level == "alert" } ? "alert" : "warn") : Ink.text }
+
+    var body: some View {
+        Group {
+            if model.geometry.attached(model.style) {
+                let side = DesktopGeometry.side(model.live)
+                HStack(spacing: model.geometry.notchWidth) {
+                    Image(systemName: glyph).frame(width: side)
+                    // A title has no room beside the notch.
+                    Text(model.live == .music ? "" : words).frame(width: side)
+                }
+                .opacity(side > 0 ? 1 : 0)
+            } else if model.live == .none {
+                Capsule().fill(Ink.dim).frame(width: 18, height: 4)
+            } else {
+                HStack(spacing: 6) {
+                    Image(systemName: glyph)
+                    if !words.isEmpty { Text(words) }
+                }
+                .padding(.horizontal, 12)
+            }
+        }
+        .font(.system(size: 12, weight: .medium))
+        .monospacedDigit()
+        .lineLimit(1)
+        .foregroundStyle(ink)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .accessibilityElement(children: .combine)
+        .accessibilityValue(words)
+    }
 }
 
 struct ExpandedView: View {
     @ObservedObject var model: PanelModel
-    @ObservedObject var sync: SyncManager
-
-    init(model: PanelModel) {
-        self.model = model
-        self.sync = model.sync
-    }
 
     var body: some View {
         VStack(spacing: 0) {
-            tabBar
-            Divider().overlay(Color.white.opacity(0.08))
-            pageContent
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-            footer
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-    }
+            HStack(spacing: 0) {
+                ForEach(PanelPage.allCases) { page in TabButton(page: page, chosen: page == model.page) { model.page = page } }
+            }
+            .padding(.horizontal, 10)
+            .padding(.top, 10)
 
-    private var tabBar: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 2) {
-                ForEach(PanelPage.allCases) { page in
-                    Button {
-                        model.page = page
-                    } label: {
-                        VStack(spacing: 3) {
-                            Image(systemName: page.symbol)
-                                .font(.system(size: 13, weight: .medium))
-                            Text(page.rawValue)
-                                .font(.system(size: 9, weight: .medium))
-                        }
-                        .frame(width: 44, height: 42)
-                        .foregroundStyle(model.page == page ? Color.white : Color.white.opacity(0.55))
-                        .background(
-                            RoundedRectangle(cornerRadius: 9, style: .continuous)
-                                .fill(model.page == page ? Color.white.opacity(0.14) : Color.clear)
-                        )
-                    }
-                    .buttonStyle(.plain)
+            Group {
+                switch model.page {
+                case .today: TodayPage(model: model)
+                case .focus: FocusPage(model: model)
+                case .music: MusicPage(model: model)
+                case .tasks: TasksPage(model: model)
+                case .clips: ClipsPage(model: model)
+                case .server: ServerPage(model: model)
+                case .settings: SettingsPage(model: model)
                 }
             }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 6)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            .padding(.horizontal, 18)
+            .padding(.top, 12)
+
+            FooterView(model: model)
+        }
+    }
+}
+
+private struct TabButton: View {
+    let page: PanelPage
+    let chosen: Bool
+    let action: () -> Void
+    @State private var hovering = false
+
+    var body: some View {
+        Button(action: action) {
+            Text(page.rawValue)
+                .font(.system(size: 13, weight: chosen ? .semibold : .regular))
+                .foregroundStyle(chosen || hovering ? Ink.text : Ink.dim)
+                .frame(maxWidth: .infinity, minHeight: 30)
+                .overlay(alignment: .bottom) { Rectangle().fill(chosen ? Ink.text : .clear).frame(height: 2).padding(.horizontal, 8) }
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering = $0 }
+        .accessibilityAddTraits(chosen ? .isSelected : [])
+    }
+}
+
+/// Sync state, or what just happened.
+private struct FooterView: View {
+    @ObservedObject var model: PanelModel
+
+    private var status: String {
+        if !model.workspace.flash.isEmpty { return model.workspace.flash }
+        switch model.sync.link {
+        case .online: return model.sync.lastSync.map { "Synced \($0.formatted(date: .omitted, time: .shortened))" } ?? "Syncing…"
+        case .connecting: return "Connecting…"
+        case .offline: return "Offline. Changes are kept here."
+        case .unauthorized: return "Token refused"
+        case .setup: return "Not connected to a server"
         }
     }
 
-    @ViewBuilder
-    private var pageContent: some View {
-        switch model.page {
-        case .nowPlaying: NowPlayingPage(model: model)
-        case .today: TodayPage(model: model)
-        case .tasks: TasksPage(model: model)
-        case .notes: NotesPage(model: model)
-        case .focus: FocusPage(model: model)
-        case .usage: UsagePage(model: model)
-        case .system: SystemPage(model: model)
-        case .server: ServerPage(model: model)
-        case .shelf: ShelfPage(model: model)
-        case .settings: SettingsPage(model: model)
+    var body: some View {
+        let link = model.sync.link
+        let quiet = model.workspace.flash.isEmpty
+        HStack(spacing: 8) {
+            Text(status).foregroundStyle(quiet && (link == .online || link == .connecting) ? Ink.dim : Ink.text).lineLimit(1)
+            Spacer(minLength: 8)
+            if model.workspace.undo != nil { PanelButton("Undo") { model.workspace.undoRemove() } }
+            else if quiet && link == .offline { PanelButton("Retry now") { model.sync.retryNow() } }
+            else if quiet && (link == .setup || link == .unauthorized) && model.page != .settings { PanelButton("Connect") { model.page = .settings } }
+            else if quiet { Text(model.hint).foregroundStyle(Ink.dim).lineLimit(1) }
         }
-    }
-
-    private var footer: some View {
-        HStack(spacing: 6) {
-            Circle()
-                .fill(sync.connected ? Color.green : (sync.lastError == nil ? Color.yellow : Color.red))
-                .frame(width: 6, height: 6)
-            Text(sync.connected ? "Synced" : (sync.lastError ?? "Connecting…"))
-                .font(.system(size: 10))
-                .foregroundStyle(.white.opacity(0.55))
-                .lineLimit(1)
-            Spacer()
-            if let ts = sync.lastSync {
-                Text(ts.formatted(date: .omitted, time: .shortened))
-                    .font(.system(size: 10))
-                    .foregroundStyle(.white.opacity(0.4))
-            }
-            Button {
-                model.collapse()
-            } label: {
-                Image(systemName: "xmark")
-                    .font(.system(size: 10, weight: .bold))
-                    .foregroundStyle(.white.opacity(0.7))
-                    .frame(width: 22, height: 22)
-                    .background(Circle().fill(Color.white.opacity(0.12)))
-            }
-            .buttonStyle(.plain)
-        }
-        .padding(.horizontal, 12)
+        .font(.small11)
+        .frame(height: 28)
+        .padding(.horizontal, 18)
         .padding(.vertical, 8)
     }
 }

@@ -1,211 +1,280 @@
+import Combine
 import Foundation
+import PanelCore
 
+/// Records, notices and monitor readings, over a WebSocket with HTTP polling
+/// whenever the socket is down.
 @MainActor
 final class SyncManager: ObservableObject {
-    @Published private(set) var connected = false
-    @Published private(set) var lastError: String?
+    enum Link { case setup, connecting, online, offline, unauthorized }
+
+    @Published private(set) var link: Link = .connecting
+    @Published private(set) var tasks: [SyncRecord] = []
+    @Published private(set) var notes: [SyncRecord] = []
+    @Published private(set) var clips: [SyncRecord] = []
     @Published private(set) var notices: [Notice] = []
+    @Published private(set) var unseen: [Notice] = []
     @Published private(set) var serverState: [String: Any] = [:]
+    @Published private(set) var serverStateAt: Date?
     @Published private(set) var usageSummary: [String: Any] = [:]
     @Published private(set) var lastSync: Date?
 
     let store: Store
-    let api: APIClient?
     let deviceId: String
-    var onChange: (() -> Void)?
+    private(set) var api: APIClient?
 
-    private var wsTask: URLSessionWebSocketTask?
-    private var wsGeneration = 0
-    private var loopsStarted = false
-    private var syncDebounce: Task<Void, Never>?
+    /// Focus, prayer, media and shelf events, handled by `Workspace`.
+    var onEvent: ((_ type: String, _ state: Any?) -> Void)?
+    /// The server became reachable: reload what it does not replay.
+    var onOnline: (() -> Void)?
+    /// One polling round passed without a socket.
+    var onPoll: (() -> Void)?
+
+    private var loop: Task<Void, Never>?
+    private var pushTimer: Task<Void, Never>?
+    private var socket: URLSessionWebSocketTask?
+    private var socketUp = false
+    private var generation = 0
+    private var failures = 0
+    private var rounds = 0
+    private var syncing = false
+    private var syncAgain = false
 
     init(store: Store) {
         self.store = store
-        self.api = APIClient()
         self.deviceId = store.deviceId()
-        self.notices = store.notices()
+        reloadRecords()
+        reloadNotices()
     }
+
+    // MARK: connection
 
     func start() {
-        guard !loopsStarted else { return }
-        loopsStarted = true
-        Task { await pushAndPull() }
-        startWebSocket()
-        startPolling()
+        api = APIClient(server: Settings.server, token: Settings.token)
+        restart()
     }
 
-    // MARK: local mutations
+    /// Returns false when the address is not usable. Takes effect at once.
+    func connect(server: String, token: String) -> Bool {
+        let secret = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let next = APIClient(server: server, token: secret.isEmpty ? Settings.token : secret) else { return false }
+        // Another server numbers its changes from its own zero.
+        if next.baseURL != api?.baseURL { store.setCursor(0) }
+        Settings.server = next.baseURL.absoluteString
+        if !secret.isEmpty { Keychain.save(secret) }
+        api = next
+        restart()
+        return true
+    }
 
-    func nowMs() -> Int64 {
-        Int64(Date().timeIntervalSince1970 * 1000)
+    func retryNow() { restart() }
+
+    private func restart() {
+        generation += 1
+        let mine = generation
+        failures = 0
+        closeSocket()
+        loop?.cancel()
+        guard let api, !api.token.isEmpty else { link = .setup; return }
+        if link != .online { link = .connecting }
+        loop = Task { [weak self] in
+            while !Task.isCancelled {
+                guard let self, self.generation == mine else { return }
+                let pause = await self.beat()
+                try? await Task.sleep(nanoseconds: UInt64(pause * 1_000_000_000))
+            }
+        }
+    }
+
+    /// One round of the loop; returns the seconds to wait before the next.
+    private func beat() async -> Double {
+        if socketUp {
+            socket?.sendPing { _ in }
+            return 20
+        }
+        await syncNow()
+        guard link == .online else { return min(30, pow(2, Double(failures))) }
+        await refresh(usage: rounds % 20 == 0)
+        onPoll?()
+        rounds += 1
+        openSocket()
+        return 3
+    }
+
+    private func succeeded() {
+        failures = 0
+        guard link != .online else { return }
+        link = .online
+        onOnline?()
+    }
+
+    private func failed(_ error: Error) {
+        if (error as? APIError)?.status == 401 { link = .unauthorized; failures = 5; return }
+        // The server answered, so the connection itself is fine.
+        if error is APIError { return }
+        failures += 1
+        // One lost request is not an outage.
+        if failures >= 2 { link = .offline }
+    }
+
+    // MARK: local changes
+
+    @discardableResult
+    func save(kind: String, id: String? = nil, data: [String: Any], after previous: Int64 = 0) -> SyncRecord {
+        write(SyncRecord(id: id ?? UUID().uuidString.lowercased(), kind: kind, updatedAt: max(nowMs(), previous + 1), deleted: false, deviceId: deviceId, data: data))
     }
 
     @discardableResult
-    func save(kind: String, id: String = UUID().uuidString.lowercased(), data: [String: Any]) -> SyncRecord {
-        let rec = SyncRecord(id: id, kind: kind, updatedAt: nowMs(), deleted: false, deviceId: deviceId, data: data)
-        store.upsert(rec, dirty: true)
-        onChange?()
-        schedulePush()
-        return rec
+    func patch(_ record: SyncRecord, _ change: [String: Any]) -> SyncRecord {
+        save(kind: record.kind, id: record.id, data: record.data.merging(change) { $1 }, after: record.updatedAt)
     }
 
-    func delete(kind: String, id: String) {
-        let rec = SyncRecord(id: id, kind: kind, updatedAt: nowMs(), deleted: true, deviceId: deviceId, data: [:])
-        store.upsert(rec, dirty: true)
-        onChange?()
-        schedulePush()
+    func delete(_ record: SyncRecord, data: [String: Any] = [:]) {
+        write(SyncRecord(id: record.id, kind: record.kind, updatedAt: max(nowMs(), record.updatedAt + 1), deleted: true, deviceId: deviceId, data: data))
     }
 
-    func schedulePush() {
-        syncDebounce?.cancel()
-        syncDebounce = Task { [weak self] in
+    @discardableResult
+    private func write(_ record: SyncRecord) -> SyncRecord {
+        store.upsert(record, dirty: true)
+        reload(kind: record.kind)
+        pushTimer?.cancel()
+        pushTimer = Task { [weak self] in
             try? await Task.sleep(nanoseconds: 400_000_000)
             guard !Task.isCancelled else { return }
-            await self?.pushAndPull()
+            await self?.syncNow()
         }
+        return record
+    }
+
+    private func reloadRecords() {
+        for kind in ["task", "note", "clip"] { reload(kind: kind) }
+    }
+
+    private func reload(kind: String) {
+        switch kind {
+        case "task": tasks = store.records(kind: kind).sorted(by: SyncRecord.byTaskOrder)
+        case "note": notes = store.records(kind: kind).sorted(by: SyncRecord.byPin)
+        case "clip":
+            let now = nowMs()
+            clips = store.records(kind: kind).filter { ($0.number("expiresAt") ?? .max) > now }.sorted(by: SyncRecord.byPin)
+        default: break
+        }
+    }
+
+    private func reloadNotices() {
+        notices = store.notices()
+        unseen = store.notices(unseenOnly: true)
+    }
+
+    func markNoticesSeen() {
+        guard !unseen.isEmpty else { return }
+        store.markAllNoticesSeen()
+        unseen = []
     }
 
     // MARK: sync
 
-    func pushAndPull() async {
-        guard let api else {
-            lastError = "no server url"
-            return
-        }
-        let dirty = store.dirtyRecords()
-        var rejected = 0
-        if !dirty.isEmpty {
+    func syncNow() async {
+        guard let api, !api.token.isEmpty else { return }
+        if syncing { syncAgain = true; return }
+        syncing = true
+        defer { syncing = false }
+        repeat {
+            syncAgain = false
+            let mine = generation
             do {
-                let resp = try await api.push(deviceId: deviceId, records: dirty)
-                let rejectedIds = Set((resp["rejected"] as? [String]) ?? [])
-                rejected = rejectedIds.count
-                store.clearDirty(ids: dirty.map(\.id).filter { !rejectedIds.contains($0) })
+                let sent = store.dirtyRecords()
+                if !sent.isEmpty {
+                    let rejected = try await api.push(deviceId: deviceId, records: sent)
+                    guard mine == generation else { return }
+                    store.clearDirty(sent)
+                    if sent.count >= 500 { syncAgain = true }
+                    // The server holds newer versions: fetch them from the start.
+                    if !rejected.isEmpty { store.setCursor(0) }
+                }
+                let (cursor, records) = try await api.pull(since: store.cursor())
+                guard mine == generation else { return }
+                let changed = Set(records.filter { store.mergeFromServer($0) }.map(\.kind))
+                store.setCursor(cursor)
+                changed.forEach(reload)
+                lastSync = Date()
+                succeeded()
             } catch {
-                lastError = "push: \(error.localizedDescription)"
+                guard mine == generation else { return }
+                failed(error)
                 return
             }
-        }
-        do {
-            let since = rejected > 0 ? 0 : store.cursor()
-            let (cursor, records) = try await api.pull(since: since)
-            for r in records { store.mergeFromServer(r) }
-            store.setCursor(cursor)
-            lastSync = Date()
-            lastError = nil
-            if !records.isEmpty { onChange?() }
-            if rejected > 0 {
-                // drop dirty flags for our superseded writes
-                store.clearDirty(ids: dirty.map(\.id))
-            }
-        } catch {
-            lastError = "pull: \(error.localizedDescription)"
-        }
-        await refreshNotices()
+        } while syncAgain
     }
 
-    func refreshNotices() async {
+    private func refresh(usage: Bool) async {
         guard let api else { return }
         if let list = try? await api.notices() {
-            for n in list { store.addNotice(n) }
-            notices = store.notices()
-            onChange?()
+            list.forEach(store.addNotice)
+            reloadNotices()
         }
+        if let state = try? await api.serverState() { take(serverState: state) }
+        if usage { await refreshUsage() }
     }
 
-    func refreshServerState() async {
-        guard let api else { return }
-        if let st = try? await api.serverState() { serverState = st }
+    func refreshUsage() async {
+        if let summary = try? await api?.usageSummary() { usageSummary = summary }
     }
 
-    func refreshUsage(days: Int = 7) async {
-        guard let api else { return }
-        if let s = try? await api.usageSummary(days: days) { usageSummary = s }
+    private func take(serverState state: [String: Any]) {
+        serverState = state
+        serverStateAt = Date()
     }
 
-    func sendNotice(level: String, title: String, body: String) async {
-        guard let api else { return }
-        try? await api.postNotice(level: level, title: title, body: body)
-    }
+    // MARK: socket
 
-    // MARK: websocket
-
-    private func startWebSocket() {
-        guard let api, let req = api.webSocketRequest() else { return }
-        wsGeneration += 1
-        let gen = wsGeneration
-        let task = URLSession.shared.webSocketTask(with: req)
-        wsTask = task
+    private func openSocket() {
+        guard let api, socket == nil else { return }
+        let task = URLSession.shared.webSocketTask(with: api.webSocketRequest())
+        socket = task
         task.resume()
-        Task { await receiveLoop(task, gen: gen) }
-    }
-
-    private func receiveLoop(_ task: URLSessionWebSocketTask, gen: Int) async {
-        while !Task.isCancelled && gen == wsGeneration {
-            do {
-                let message = try await task.receive()
-                let data: Data
-                switch message {
-                case .string(let s): data = Data(s.utf8)
-                case .data(let d): data = d
-                @unknown default: continue
-                }
-                if let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
-                    handleEvent(obj)
-                }
-            } catch {
-                connected = false
-                if gen == wsGeneration {
-                    try? await Task.sleep(nanoseconds: 3_000_000_000)
-                    if gen == wsGeneration { startWebSocket() }
-                }
-                return
+        Task { [weak self] in
+            while let message = try? await task.receive() {
+                guard let self, self.socket === task else { return }
+                var data = Data()
+                if case .string(let text) = message { data = Data(text.utf8) }
+                if case .data(let bytes) = message { data = bytes }
+                if let event = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] { await self.handle(event) }
             }
+            guard let self, self.socket === task else { return }
+            // A socket that worked is replaced at once. One that never opened
+            // waits for the next round, while polling carries on.
+            let wasUp = self.socketUp
+            self.closeSocket()
+            if wasUp { self.restart() }
         }
     }
 
-    private func handleEvent(_ obj: [String: Any]) {
-        switch obj["type"] as? String {
+    private func closeSocket() {
+        socket?.cancel(with: .goingAway, reason: nil)
+        socket = nil
+        socketUp = false
+    }
+
+    private func handle(_ event: [String: Any]) async {
+        let type = event["type"] as? String ?? ""
+        switch type {
         case "hello":
-            connected = true
-            lastError = nil
+            socketUp = true
+            await syncNow()
         case "record.changed":
-            if let r = (obj["record"] as? [String: Any]).flatMap(SyncRecord.from) {
-                store.mergeFromServer(r)
-                onChange?()
-            }
+            await syncNow()
         case "notice":
-            if let n = (obj["notice"] as? [String: Any]).flatMap(Notice.from) {
-                store.addNotice(n)
-                notices = store.notices()
-                if let rule = n.rule, rule.hasPrefix("ai-") || rule == "active-hours-target" {
-                    // usage-related notice
-                    onChange?()
-                }
-                onChange?()
+            if let notice = (event["notice"] as? [String: Any]).flatMap(Notice.from) {
+                store.addNotice(notice)
+                reloadNotices()
             }
         case "server.state":
-            if let st = obj["state"] as? [String: Any] { serverState = st }
+            if let state = event["state"] as? [String: Any] { take(serverState: state) }
         case "usage.summary":
-            if let s = obj["summary"] as? [String: Any] { usageSummary = s }
+            if let summary = event["summary"] as? [String: Any] { usageSummary = summary }
         default:
-            break
-        }
-    }
-
-    // MARK: polling fallback
-
-    private func startPolling() {
-        Task { [weak self] in
-            while let self, !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 3_000_000_000)
-                if !self.connected {
-                    await self.pushAndPull()
-                    await self.refreshServerState()
-                }
-                if let task = self.wsTask {
-                    task.sendPing { _ in }
-                }
-            }
+            onEvent?(type, event["state"])
         }
     }
 }

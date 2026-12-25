@@ -1,14 +1,18 @@
 import AppKit
+import Combine
 import CryptoKit
 import Foundation
+import PanelCore
 
 /// In-app Ed25519 updater: checks `<server>/releases/manifest.json`, verifies SHA-256 +
 /// Ed25519 (public key embedded in Info.plist as `PanelUpdatePublicKey`), checks the new
 /// bundle's code signature, then swaps `~/Applications/Panel.app`.
 @MainActor
-final class UpdateService {
+final class UpdateService: ObservableObject {
     static let shared = UpdateService()
-    private let currentVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.1.0"
+    /// A newer version found in the background. Shown in Settings, never as an alert.
+    @Published private(set) var available = ""
+    let currentVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.1.0"
     private var timer: Timer?
 
     func startBackgroundChecks() {
@@ -23,7 +27,7 @@ final class UpdateService {
     }
 
     private func check(interactive: Bool) {
-        guard let api = APIClient() else { return }
+        guard let api = APIClient(server: Settings.server, token: Settings.token) else { return }
         var req = URLRequest(url: api.baseURL.appendingPathComponent("releases/manifest.json"))
         req.setValue("Bearer \(api.token)", forHTTPHeaderField: "Authorization")
         req.timeoutInterval = 8
@@ -41,7 +45,7 @@ final class UpdateService {
                     if interactive {
                         prompt(version: latest, artifact: mac, api: api)
                     } else {
-                        notify(title: "Panel update available", body: "Version \(latest) is ready — open the menu bar › Check for Updates.")
+                        available = latest
                     }
                 } else if interactive {
                     info("Panel is up to date", "You have \(currentVersion).")
@@ -55,8 +59,8 @@ final class UpdateService {
     private func prompt(version: String, artifact: [String: Any], api: APIClient) {
         let alert = NSAlert()
         alert.messageText = "Panel \(version) is available"
-        alert.informativeText = "You have \(currentVersion). Install and relaunch?"
-        alert.addButton(withTitle: "Install Update")
+        alert.informativeText = "You have \(currentVersion). The panel closes for a moment while it installs."
+        alert.addButton(withTitle: "Install and Relaunch")
         alert.addButton(withTitle: "Later")
         if alert.runModal() == .alertFirstButtonReturn {
             Task { await install(artifact: artifact, api: api) }
@@ -156,13 +160,5 @@ final class UpdateService {
         a.messageText = title
         a.informativeText = body
         a.runModal()
-    }
-
-    private func notify(title: String, body: String) {
-        let a = NSAlert()
-        a.messageText = title
-        a.informativeText = body
-        a.addButton(withTitle: "OK")
-        DispatchQueue.main.async { a.runModal() }
     }
 }
