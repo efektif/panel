@@ -20,6 +20,11 @@ pub struct Config {
     pub nginx_access_log: Option<String>,
     #[serde(default)]
     pub auth_log: Option<String>,
+    /// Advertised HTTP(S) origin reachable from phones. Enables Phone Drop.
+    #[serde(default)]
+    pub phone_drop_origin: Option<String>,
+    #[serde(default)]
+    pub focus_timezone: chrono_tz::Tz,
 }
 
 fn default_bind() -> String {
@@ -67,15 +72,33 @@ impl Default for AlertConfig {
     }
 }
 
-fn d_conn() -> f64 { 200.0 }
-fn d_req() -> f64 { 500.0 }
-fn d_ssh() -> u32 { 20 }
-fn d_cpu() -> f64 { 90.0 }
-fn d_disk() -> f64 { 90.0 }
-fn d_ai() -> f64 { 85.0 }
-fn d_active() -> f64 { 10.0 }
-fn d_debounce() -> u64 { 300 }
-fn d_keep() -> usize { 50 }
+fn d_conn() -> f64 {
+    200.0
+}
+fn d_req() -> f64 {
+    500.0
+}
+fn d_ssh() -> u32 {
+    20
+}
+fn d_cpu() -> f64 {
+    90.0
+}
+fn d_disk() -> f64 {
+    90.0
+}
+fn d_ai() -> f64 {
+    85.0
+}
+fn d_active() -> f64 {
+    10.0
+}
+fn d_debounce() -> u64 {
+    300
+}
+fn d_keep() -> usize {
+    50
+}
 
 impl Config {
     pub fn load(path: &Path) -> Result<Config, String> {

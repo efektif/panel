@@ -13,6 +13,8 @@ scripts/  dev, install, smoke, release
 ```sh
 scripts/dev-server.sh          # builds, runs on 127.0.0.1:8787 with token "dev"
 curl -s -H "Authorization: Bearer dev" http://127.0.0.1:8787/healthz
+cargo fmt --manifest-path server/Cargo.toml --check
+cargo clippy --manifest-path server/Cargo.toml --all-targets -- -D warnings
 cargo test --manifest-path server/Cargo.toml
 ```
 
@@ -24,7 +26,35 @@ swift build --package-path mac
 
 ## Protocol changes
 
-Update `protocol/schema.json` + fixtures first, then the server, then clients.
+Use the [HTTP and WebSocket contract](PROTOCOL.md) and the JSON schemas under `protocol/`. Keep the HTTP, WebSocket and polling paths compatible with existing clients. Update fixtures when changing a wire shape.
+
+## Focus, Phone Drop and checkout configuration
+
+Use an IANA name for `focus_timezone` in the TOML config. The default is `UTC`. Set `phone_drop_origin` to an HTTP(S) origin reachable by the phone, such as a private HTTPS Tailscale name. Leave it unset to disable Phone Drop. Authenticated shelf uploads remain available. The server uses the configured origin for QR links and checks the originating browser on submissions.
+
+For a local Phone Drop smoke test, start the development server with `PANEL_PHONE_DROP_ORIGIN=http://127.0.0.1:8787 scripts/dev-server.sh`. With `jq` available, the following uses a repository text file as the test payload.
+
+```sh
+url=$(curl --fail-with-body -sS http://127.0.0.1:8787/api/phone-drop/tokens \
+  -H 'Authorization: Bearer dev' -H 'Content-Type: application/json' \
+  -d '{}' | jq -r .uploadUrl)
+curl --fail-with-body -sS -F 'file=@docs/FEATURES.md;type=text/plain' "$url"
+curl --fail-with-body -sS -H 'Authorization: Bearer dev' http://127.0.0.1:8787/api/shelf
+```
+
+The default license tier is Free. The systemd service optionally reads `/etc/panel/billing.env`. Set the desired variables in that file, or export them when starting the server manually.
+
+| Environment variable | Value |
+| --- | --- |
+| `PANEL_LICENSE_TIER` | `free` or `pro` |
+| `PANEL_CHECKOUT_QRIS_URL` | Piti QRIS hosted checkout HTTPS URL |
+| `PANEL_CHECKOUT_VA_URL` | Piti virtual account hosted checkout HTTPS URL |
+| `PANEL_CHECKOUT_GLOBAL_URL` | Global hosted checkout HTTPS URL |
+| `PANEL_CHECKOUT_TELEGRAM_URL` | HTTPS checkout or support link on `t.me` |
+
+Skip variables for unavailable checkout options. The server exposes these links and reads the operator-set tier. The payment providers handle checkout.
+
+The SQLite database stores shelf blobs, token digests, and workspace data with WAL enabled. The systemd service creates files with a private umask. Treat the database, its WAL and backups as sensitive. The server prunes expired entries at startup and at 30-second intervals, and checkpoints during graceful shutdown. Use a private bind address, keep bearer headers and drop URLs out of logs, and use the authenticated devices' trusted LAN or Tailscale network. Rate limiting keys off the direct connection address. Requests behind a reverse proxy share the proxy's address for rate limiting.
 
 ## Signing and auto-update
 
@@ -34,6 +64,6 @@ Update `protocol/schema.json` + fixtures first, then the server, then clients.
 - Release: `PANEL_RELEASE_HOST=user@server scripts/release.sh 0.2.0` builds, signs, packages, writes `manifest.json` + `appcast.xml`, and rsyncs into `/var/lib/panel/releases`.
 - Signing keys are never committed (see `.gitignore`).
 
-## Deferred (not in v1)
+## Deferred
 
-Phone drop with QR pairing (scan to send files from a phone on the same Wi-Fi onto the shelf — Tailscale folder/AirDrop share covers it), audio recording, prayer/stocks/health-style integrations, Windows build.
+Audio recording, stocks and health integrations, and a Windows build.

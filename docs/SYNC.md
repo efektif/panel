@@ -6,14 +6,13 @@ Offline-first, last-write-wins, no accounts.
 - Clients keep a local store with a dirty flag and a server `cursor`.
 - **Pull**: `GET /api/sync/pull?since=<cursor>` → `{ cursor, records }`.
 - **Push**: `POST /api/sync/push` with `{ deviceId, records }`. Server keeps the newest `updatedAt`; ties broken by `deviceId`. Deletes are tombstones (`deleted: true`).
-- Every accepted change gets a monotonically increasing server `seq`; the op-log is what pull returns and what `/ws` broadcasts as `record.changed`.
+- Each accepted change gets a monotonically increasing server `seq`. Pull returns the latest version of each record changed since the supplied cursor. Use WebSocket `record.changed` events to trigger pulls and recover from reconnects.
 
 Record kinds: `task`, `note`, `clip`, `focus_session`, `usage_day`, `ai_usage`, `setting`, `shelf_item`, `device`, `notice_ack`.
 
 ## Scope
 
-Synced: tasks, notes, clipboard text (≤ 8000 chars), shelf metadata, focus state, usage days (active hours, app/game minutes), AI usage snapshots, settings, notices/acks, device presence.
-Not synced: calendar events (macOS local only), file contents, passwords/concealed clipboard entries.
+Record sync covers tasks, notes, clipboard text (up to 8,000 characters), legacy shelf metadata, focus history, usage days, AI usage snapshots, settings, notice acknowledgements, and device presence. Shared focus state and file contents use dedicated endpoints in the [workspace contract](PROTOCOL.md). Calendar events stay local to macOS, and clients skip concealed clipboard entries.
 
 ## Usage aggregation
 

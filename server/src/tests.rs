@@ -1,5 +1,4 @@
 use crate::config::{hash_token, Config};
-use crate::db::Db;
 use crate::model::{PushRequest, Record};
 use crate::{build_router, AppState};
 use axum::body::Body;
@@ -10,35 +9,49 @@ use std::sync::Arc;
 use tower::ServiceExt;
 
 fn test_state() -> Arc<AppState> {
-    let config: Config = toml::from_str("bind = \"127.0.0.1:0\"\ndb_path = \":memory:\"\ntoken_hash = \"\"").unwrap();
-    let (tx, _) = tokio::sync::broadcast::channel(16);
-    Arc::new(AppState {
-        db: Db::open(":memory:").unwrap(),
-        token_hashes: vec![hash_token("secret")],
-        config,
-        events: tx,
-        monitor: crate::monitor::MonitorState::new(),
-    })
+    let mut config: Config =
+        toml::from_str("bind = \"127.0.0.1:0\"\ndb_path = \":memory:\"").unwrap();
+    config.token_hashes = vec![hash_token("secret")];
+    config.phone_drop_origin = Some("http://panel.test:8787".into());
+    Arc::new(AppState::new(config).unwrap())
 }
 
-async fn call(state: Arc<AppState>, method: &str, uri: &str, token: Option<&str>, body: Option<Value>) -> (StatusCode, Value) {
+async fn call(
+    state: Arc<AppState>,
+    method: &str,
+    uri: &str,
+    token: Option<&str>,
+    body: Option<Value>,
+) -> (StatusCode, Value) {
     let mut b = Request::builder().method(method).uri(uri);
     if let Some(t) = token {
         b = b.header("authorization", format!("Bearer {t}"));
     }
     let req = if let Some(json) = body {
-        b.header("content-type", "application/json").body(Body::from(json.to_string())).unwrap()
+        b.header("content-type", "application/json")
+            .body(Body::from(json.to_string()))
+            .unwrap()
     } else {
         b.body(Body::empty()).unwrap()
     };
     let resp = build_router(state).oneshot(req).await.unwrap();
     let status = resp.status();
     let bytes = resp.into_body().collect().await.unwrap().to_bytes();
-    (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
 }
 
 fn rec(id: &str, kind: &str, updated: i64, device: &str, data: Value) -> Record {
-    Record { id: id.into(), kind: kind.into(), updated_at: updated, deleted: false, device_id: device.into(), data }
+    Record {
+        id: id.into(),
+        kind: kind.into(),
+        updated_at: updated,
+        deleted: false,
+        device_id: device.into(),
+        data,
+    }
 }
 
 #[tokio::test]
@@ -50,20 +63,51 @@ async fn healthz_is_public_and_auth_required() {
 
     let (s, _) = call(st.clone(), "GET", "/api/sync/pull?since=0", None, None).await;
     assert_eq!(s, StatusCode::UNAUTHORIZED);
-    let (s, _) = call(st.clone(), "GET", "/api/sync/pull?since=0", Some("wrong"), None).await;
+    let (s, _) = call(
+        st.clone(),
+        "GET",
+        "/api/sync/pull?since=0",
+        Some("wrong"),
+        None,
+    )
+    .await;
     assert_eq!(s, StatusCode::UNAUTHORIZED);
-    let (s, _) = call(st.clone(), "GET", "/api/sync/pull?since=0", Some("secret"), None).await;
+    let (s, _) = call(
+        st.clone(),
+        "GET",
+        "/api/sync/pull?since=0",
+        Some("secret"),
+        None,
+    )
+    .await;
     assert_eq!(s, StatusCode::OK);
 }
 
 #[tokio::test]
 async fn rejects_unknown_kind_and_empty_device() {
     let st = test_state();
-    let bad = PushRequest { device_id: "d1".into(), records: vec![rec("x", "bogus", 1, "d1", json!({}))] };
-    let (s, _) = call(st.clone(), "POST", "/api/sync/push", Some("secret"), Some(serde_json::to_value(bad).unwrap())).await;
+    let bad = PushRequest {
+        device_id: "d1".into(),
+        records: vec![rec("x", "bogus", 1, "d1", json!({}))],
+    };
+    let (s, _) = call(
+        st.clone(),
+        "POST",
+        "/api/sync/push",
+        Some("secret"),
+        Some(serde_json::to_value(bad).unwrap()),
+    )
+    .await;
     assert_eq!(s, StatusCode::BAD_REQUEST);
 
-    let (s, _) = call(st.clone(), "POST", "/api/sync/push", Some("secret"), Some(json!({"deviceId":"", "records":[]}))).await;
+    let (s, _) = call(
+        st.clone(),
+        "POST",
+        "/api/sync/push",
+        Some("secret"),
+        Some(json!({"deviceId":"", "records":[]})),
+    )
+    .await;
     assert_eq!(s, StatusCode::BAD_REQUEST);
 }
 
@@ -73,19 +117,41 @@ async fn push_then_pull_roundtrip_and_cursor() {
     let body = serde_json::to_value(PushRequest {
         device_id: "mac".into(),
         records: vec![rec("t1", "task", 100, "mac", json!({"title": "a"}))],
-    }).unwrap();
-    let (s, v) = call(st.clone(), "POST", "/api/sync/push", Some("secret"), Some(body)).await;
+    })
+    .unwrap();
+    let (s, v) = call(
+        st.clone(),
+        "POST",
+        "/api/sync/push",
+        Some("secret"),
+        Some(body),
+    )
+    .await;
     assert_eq!(s, StatusCode::OK);
     assert_eq!(v["seqs"][0]["seq"], 1);
 
-    let (s, v) = call(st.clone(), "GET", "/api/sync/pull?since=0", Some("secret"), None).await;
+    let (s, v) = call(
+        st.clone(),
+        "GET",
+        "/api/sync/pull?since=0",
+        Some("secret"),
+        None,
+    )
+    .await;
     assert_eq!(s, StatusCode::OK);
     assert_eq!(v["cursor"], 1);
     assert_eq!(v["records"].as_array().unwrap().len(), 1);
     assert_eq!(v["records"][0]["data"]["title"], "a");
 
     // pulling from the latest cursor yields nothing
-    let (_, v) = call(st.clone(), "GET", "/api/sync/pull?since=1", Some("secret"), None).await;
+    let (_, v) = call(
+        st.clone(),
+        "GET",
+        "/api/sync/pull?since=1",
+        Some("secret"),
+        None,
+    )
+    .await;
     assert_eq!(v["records"].as_array().unwrap().len(), 0);
     assert_eq!(v["cursor"], 1);
 }
@@ -93,9 +159,16 @@ async fn push_then_pull_roundtrip_and_cursor() {
 #[tokio::test]
 async fn last_write_wins_with_device_tiebreak_and_tombstones() {
     let st = test_state();
-    let (_, _) = call(st.clone(), "POST", "/api/sync/push", Some("secret"), Some(json!({
-        "deviceId": "mac", "records": [rec("t1", "task", 200, "mac", json!({"title": "new"}))]
-    }))).await;
+    let (_, _) = call(
+        st.clone(),
+        "POST",
+        "/api/sync/push",
+        Some("secret"),
+        Some(json!({
+            "deviceId": "mac", "records": [rec("t1", "task", 200, "mac", json!({"title": "new"}))]
+        })),
+    )
+    .await;
     // older write from another device is rejected
     let (_, v) = call(st.clone(), "POST", "/api/sync/push", Some("secret"), Some(json!({
         "deviceId": "linux", "records": [rec("t1", "task", 150, "linux", json!({"title": "old"}))]
@@ -109,10 +182,24 @@ async fn last_write_wins_with_device_tiebreak_and_tombstones() {
     // tombstone wins when newer
     let mut dead = rec("t1", "task", 300, "mac", json!({}));
     dead.deleted = true;
-    let (_, _) = call(st.clone(), "POST", "/api/sync/push", Some("secret"), Some(json!({
-        "deviceId": "mac", "records": [dead]
-    }))).await;
-    let (_, v) = call(st.clone(), "GET", "/api/sync/pull?since=0", Some("secret"), None).await;
+    let (_, _) = call(
+        st.clone(),
+        "POST",
+        "/api/sync/push",
+        Some("secret"),
+        Some(json!({
+            "deviceId": "mac", "records": [dead]
+        })),
+    )
+    .await;
+    let (_, v) = call(
+        st.clone(),
+        "GET",
+        "/api/sync/pull?since=0",
+        Some("secret"),
+        None,
+    )
+    .await;
     let last = v["records"].as_array().unwrap().last().unwrap().clone();
     assert_eq!(last["deleted"], true);
     assert_eq!(v["cursor"], 3);
@@ -145,7 +232,11 @@ fn alerts_fire_once_per_debounce_window() {
         http_requests_per_sec: None,
         http_status_mix: HashMap::new(),
         tailscale_peers: vec![],
-        top_processes: vec![TopProcess { name: "x".into(), cpu: 1.0, mem: 1.0 }],
+        top_processes: vec![TopProcess {
+            name: "x".into(),
+            cpu: 1.0,
+            mem: 1.0,
+        }],
         recent_notices: vec![],
         new_conn_per_sec: 0.0,
     };
@@ -169,7 +260,11 @@ fn alerts_fire_once_per_debounce_window() {
     let mut fired_cpu = false;
     for _ in 0..35 {
         s2.ts += 2_000;
-        if engine.evaluate(&s2, &cfg).iter().any(|n| n.rule.as_deref() == Some("high-cpu")) {
+        if engine
+            .evaluate(&s2, &cfg)
+            .iter()
+            .any(|n| n.rule.as_deref() == Some("high-cpu"))
+        {
             fired_cpu = true;
             break;
         }
@@ -198,11 +293,19 @@ fn usage_summary_aggregates_across_devices() {
         }
     }
     let ai = Record {
-        id: "ai-1".into(), kind: "ai_usage".into(), updated_at: 5, deleted: false, device_id: "mac".into(),
+        id: "ai-1".into(),
+        kind: "ai_usage".into(),
+        updated_at: 5,
+        deleted: false,
+        device_id: "mac".into(),
         data: json!({"provider": "codex", "tokensUsed": 10, "percentUsed": 50.0}),
     };
     let summary = crate::usage::compute_from(
-        &[usage("mac", "2026-12-18", 3600, 1800), usage("linux", "2026-12-18", 1800, 0), usage("mac", "2026-12-19", 1800, 0)],
+        &[
+            usage("mac", "2026-12-18", 3600, 1800),
+            usage("linux", "2026-12-18", 1800, 0),
+            usage("mac", "2026-12-19", 1800, 0),
+        ],
         &[ai],
         7,
     );
@@ -213,7 +316,14 @@ fn usage_summary_aggregates_across_devices() {
     assert_eq!(summary["ai"][0]["provider"], "codex");
     assert_eq!(summary["perDevice"]["linux"]["activeHours"], 0.5);
     // days filter keeps only the most recent date
-    let one = crate::usage::compute_from(&[usage("mac", "2026-12-18", 3600, 0), usage("mac", "2026-12-19", 1800, 0)], &[], 1);
+    let one = crate::usage::compute_from(
+        &[
+            usage("mac", "2026-12-18", 3600, 0),
+            usage("mac", "2026-12-19", 1800, 0),
+        ],
+        &[],
+        1,
+    );
     assert!(one["activeHours"].get("2026-12-18").is_none());
     assert_eq!(one["activeHours"]["2026-12-19"], 0.5);
 }
@@ -229,16 +339,30 @@ async fn notice_push_list_and_query_token_auth() {
     let (s, _) = call(st.clone(), "GET", "/api/state?token=nope", None, None).await;
     assert_eq!(s, StatusCode::UNAUTHORIZED);
 
-    let (s, v) = call(st.clone(), "POST", "/api/notices", Some("secret"), Some(json!({
-        "level": "warn", "title": "fail2ban", "body": "banned 203.0.113.9"
-    }))).await;
+    let (s, v) = call(
+        st.clone(),
+        "POST",
+        "/api/notices",
+        Some("secret"),
+        Some(json!({
+            "level": "warn", "title": "fail2ban", "body": "banned 203.0.113.9"
+        })),
+    )
+    .await;
     assert_eq!(s, StatusCode::CREATED);
     assert!(v["id"].as_str().unwrap().starts_with("n-"));
     let (s, v) = call(st.clone(), "GET", "/api/notices", Some("secret"), None).await;
     assert_eq!(s, StatusCode::OK);
     assert_eq!(v["notices"][0]["title"], "fail2ban");
     // invalid level
-    let (s, _) = call(st.clone(), "POST", "/api/notices", Some("secret"), Some(json!({"level":"nope","title":"x","body":"y"}))).await;
+    let (s, _) = call(
+        st.clone(),
+        "POST",
+        "/api/notices",
+        Some("secret"),
+        Some(json!({"level":"nope","title":"x","body":"y"})),
+    )
+    .await;
     assert_eq!(s, StatusCode::BAD_REQUEST);
 }
 
@@ -251,10 +375,24 @@ async fn ai_usage_and_active_hours_pushes_raise_notices() {
         {"id":"u-1","kind":"usage_day","updatedAt":11,"deleted":false,"deviceId":"mac",
          "data":{"date":"2026-12-19","activeSeconds":40000}}
     ]});
-    let (s, _) = call(st.clone(), "POST", "/api/sync/push", Some("secret"), Some(body)).await;
+    let (s, _) = call(
+        st.clone(),
+        "POST",
+        "/api/sync/push",
+        Some("secret"),
+        Some(body),
+    )
+    .await;
     assert_eq!(s, StatusCode::OK);
     let (_, v) = call(st.clone(), "GET", "/api/notices", Some("secret"), None).await;
-    let rules: Vec<String> = v["notices"].as_array().unwrap().iter().filter_map(|n| n["rule"].as_str().map(String::from)).collect();
+    let rules: Vec<String> = v["notices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|n| n["rule"].as_str().map(String::from))
+        .collect();
     assert!(rules.contains(&"ai-plan-near-limit".to_string()));
     assert!(rules.contains(&"active-hours-target".to_string()));
 }
+
+mod workspace;

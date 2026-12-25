@@ -1,0 +1,22 @@
+[
+  { "type": "hello", "cursor": 3 },
+  { "type": "shelf.changed" },
+  { "type": "prayer.state", "state": null },
+  { "type": "media.state", "state": null },
+  {
+    "type": "focus.state",
+    "state": {
+      "revision": 2, "mode": "focus", "durationSeconds": 1500, "remainingMs": 1495000,
+      "endsAt": null, "sessionCount": 3, "sessionsToday": 1, "dailyGoal": 4,
+      "goalDate": "2026-12-25", "timezone": "Asia/Jakarta", "serverNow": 1798160405000
+    }
+  },
+  {
+    "type": "record.changed",
+    "seq": 3,
+    "record": {
+      "id": "clip-a2", "kind": "clip", "updatedAt": 1798160405000,
+      "deleted": true, "deviceId": "panel-server", "data": {}
+    }
+  }
+]

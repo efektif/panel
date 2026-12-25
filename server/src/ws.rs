@@ -5,137 +5,161 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
 use futures_util::{SinkExt, StreamExt};
-use serde::Deserialize;
-use serde_json::json;
+use serde_json::{json, Value};
 use std::sync::Arc;
+use std::time::Duration;
 
-use crate::config::hash_token;
-use crate::Event;
-use crate::AppState;
+use crate::security::ApiError;
+use crate::{AppState, Event};
 
-#[derive(Deserialize)]
-pub struct TokenQuery {
-    #[serde(default)]
-    pub token: Option<String>,
+const WS_TIMEOUT: Duration = Duration::from_secs(5);
+
+pub async fn ws_handler(ws: WebSocketUpgrade, State(state): State<Arc<AppState>>) -> Response {
+    ws.max_message_size(4096)
+        .max_frame_size(4096)
+        .on_upgrade(move |socket| handle_socket(socket, state))
 }
 
-/// WebSocket endpoint: `GET /ws` with bearer header or `?token=`.
-pub async fn ws_handler(ws: WebSocketUpgrade, State(state): State<Arc<AppState>>) -> Response {
-    ws.on_upgrade(move |socket| handle_socket(socket, state))
+fn initial(
+    state: &AppState,
+) -> Result<(Vec<Value>, tokio::sync::broadcast::Receiver<Event>), ApiError> {
+    let _mutation = state.mutations.lock().unwrap();
+    let cursor = state.db.cursor().map_err(ApiError::internal)?;
+    let snapshot = state.monitor.last.lock().unwrap().clone();
+    let events = vec![
+        json!({ "type": "hello", "cursor": cursor }),
+        Event::ServerState(snapshot).to_json(),
+        Event::Focus(crate::focus::snapshot_locked(state)?).to_json(),
+        Event::Prayer(crate::prayer::snapshot_locked(state)?).to_json(),
+        Event::Media(crate::media::snapshot_locked(state)?).to_json(),
+        Event::ShelfChanged.to_json(),
+    ];
+    Ok((events, state.events.subscribe()))
+}
+
+async fn write(
+    sender: &mut futures_util::stream::SplitSink<WebSocket, Message>,
+    message: Message,
+) -> bool {
+    matches!(
+        tokio::time::timeout(WS_TIMEOUT, sender.send(message)).await,
+        Ok(Ok(()))
+    )
+}
+
+fn should_send(state: &AppState, event: &Event) -> bool {
+    match event {
+        Event::RecordChanged(change) if change.record.kind == "clip" && !change.record.deleted => {
+            state
+                .db
+                .live_clip_event(change, crate::monitor::now_ms())
+                .unwrap_or(false)
+        }
+        _ => true,
+    }
 }
 
 async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
     let (mut sender, mut receiver) = socket.split();
-    let cursor = state.db.cursor().unwrap_or(0);
-    let hello = json!({ "type": "hello", "cursor": cursor });
-    if sender.send(Message::Text(hello.to_string().into())).await.is_err() {
+    let mut shutdown = state.shutdown.subscribe();
+    if *shutdown.borrow() {
         return;
     }
-    // Prime with the latest server state + recent notices.
-    let snapshot = state.monitor.last.lock().unwrap().clone();
-    let _ = sender
-        .send(Message::Text(json!({ "type": "server.state", "state": snapshot }).to_string().into()))
-        .await;
-
-    let mut rx = state.events.subscribe();
+    let Ok((events, mut rx)) = initial(&state) else {
+        return;
+    };
+    for event in events {
+        if !write(&mut sender, Message::Text(event.to_string().into())).await {
+            return;
+        }
+    }
     loop {
         tokio::select! {
-            ev = rx.recv() => {
-                match ev {
-                    Ok(ev) => {
-                        let text = ev.to_json().to_string();
-                        if sender.send(Message::Text(text.into())).await.is_err() {
-                            break;
-                        }
-                    }
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                    Err(_) => break,
+            _ = shutdown.changed() => break,
+            event = rx.recv() => {
+                let Ok(event) = event else { break };
+                if should_send(&state, &event)
+                    && !write(&mut sender, Message::Text(event.to_json().to_string().into())).await
+                {
+                    break;
                 }
             }
-            msg = receiver.next() => {
-                match msg {
-                    Some(Ok(Message::Ping(p))) => {
-                        if sender.send(Message::Pong(p)).await.is_err() { break; }
+            message = receiver.next() => {
+                match message {
+                    Some(Ok(Message::Ping(payload))) => {
+                        if !write(&mut sender, Message::Pong(payload)).await { break; }
                     }
-                    Some(Ok(Message::Close(_))) | None => break,
-                    Some(Err(_)) => break,
+                    Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
                     _ => {}
                 }
             }
         }
     }
+    let _ = write(&mut sender, Message::Close(None)).await;
 }
-
-/// Token check that accepts either the Authorization header or `?token=` (for Sparkle/curl/Qt).
-pub async fn require_token_any(
-    State(state): State<Arc<AppState>>,
-    req: axum::http::Request<axum::body::Body>,
-    next: axum::middleware::Next,
-) -> Response {
-    let header_tok = req
-        .headers()
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "));
-    let query_tok = req.uri().query().and_then(|q| {
-        q.split('&')
-            .filter_map(|kv| kv.split_once('='))
-            .find(|(k, _)| *k == "token")
-            .map(|(_, v)| v.to_string())
-    });
-    let ok = [header_tok.map(String::from), query_tok]
-        .into_iter()
-        .flatten()
-        .any(|t| state.token_hashes.iter().any(|want| *want == hash_token(&t)));
-    if !ok {
-        return (StatusCode::UNAUTHORIZED, Json(json!({"error": "unauthorized"}))).into_response();
-    }
-    next.run(req).await
-}
-
-#[allow(dead_code)]
-pub fn _same(_: Event) {}
 
 pub mod releases {
     use super::*;
-    use std::path::PathBuf;
+    use std::path::{Component, Path as FilePath, PathBuf};
 
     fn root(state: &Arc<AppState>) -> Option<PathBuf> {
         state.config.releases_dir.as_ref().map(PathBuf::from)
     }
 
+    async fn release_path(root: &FilePath, name: &str) -> Option<PathBuf> {
+        if FilePath::new(name)
+            .components()
+            .any(|part| !matches!(part, Component::Normal(_)))
+            || name.contains('\\')
+        {
+            return None;
+        }
+        let root = tokio::fs::canonicalize(root).await.ok()?;
+        let file = tokio::fs::canonicalize(root.join(name)).await.ok()?;
+        file.starts_with(&root).then_some(file)
+    }
+
     pub async fn manifest(State(state): State<Arc<AppState>>) -> Response {
         let Some(dir) = root(&state) else {
-            return (StatusCode::OK, Json(json!({"version": null, "artifacts": []}))).into_response();
+            return (
+                StatusCode::OK,
+                Json(json!({"version": null, "artifacts": []})),
+            )
+                .into_response();
         };
-        match tokio::fs::read_to_string(dir.join("manifest.json")).await {
-            Ok(text) => (
-                [(header::CONTENT_TYPE, "application/json")],
-                text,
+        let Some(file) = release_path(&dir, "manifest.json").await else {
+            return Json(json!({"version": null, "artifacts": []})).into_response();
+        };
+        match tokio::fs::read_to_string(file).await {
+            Ok(text) => ([(header::CONTENT_TYPE, "application/json")], text).into_response(),
+            Err(_) => (
+                StatusCode::OK,
+                Json(json!({"version": null, "artifacts": []})),
             )
                 .into_response(),
-            Err(_) => (StatusCode::OK, Json(json!({"version": null, "artifacts": []}))).into_response(),
         }
     }
 
     pub async fn appcast(State(state): State<Arc<AppState>>) -> Response {
-        let Some(dir) = root(&state) else { return (StatusCode::NOT_FOUND, "no appcast").into_response() };
-        match tokio::fs::read(dir.join("appcast.xml")).await {
-            Ok(bytes) => (
-                [(header::CONTENT_TYPE, "application/xml")],
-                bytes,
-            )
-                .into_response(),
+        let Some(dir) = root(&state) else {
+            return (StatusCode::NOT_FOUND, "no appcast").into_response();
+        };
+        let Some(file) = release_path(&dir, "appcast.xml").await else {
+            return StatusCode::NOT_FOUND.into_response();
+        };
+        match tokio::fs::read(file).await {
+            Ok(bytes) => ([(header::CONTENT_TYPE, "application/xml")], bytes).into_response(),
             Err(_) => (StatusCode::NOT_FOUND, "no appcast").into_response(),
         }
     }
 
     pub async fn file(State(state): State<Arc<AppState>>, Path(path): Path<String>) -> Response {
-        let Some(dir) = root(&state) else { return (StatusCode::NOT_FOUND, "no releases").into_response() };
-        if path.contains("..") || path.starts_with('/') {
-            return (StatusCode::BAD_REQUEST, "bad path").into_response();
-        }
-        let full = dir.join(&path);
+        let Some(dir) = root(&state) else {
+            return (StatusCode::NOT_FOUND, "no releases").into_response();
+        };
+        let Some(full) = release_path(&dir, &path).await else {
+            return StatusCode::NOT_FOUND.into_response();
+        };
         match tokio::fs::read(&full).await {
             Ok(bytes) => {
                 let ctype = if path.ends_with(".md") {

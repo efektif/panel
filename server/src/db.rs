@@ -1,8 +1,10 @@
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
+use serde::{de::DeserializeOwned, Serialize};
 use std::path::Path;
 use std::sync::Mutex;
 
 use crate::model::{PullResponse, PushResponse, Record, SeqEntry, SeqRecord};
+use crate::security::ApiError;
 
 pub struct Db {
     conn: Mutex<Connection>,
@@ -10,13 +12,18 @@ pub struct Db {
 
 impl Db {
     pub fn open(path: &str) -> Result<Db, String> {
-        if path != ":memory:" {
-            if let Some(parent) = Path::new(path).parent() {
-                std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-            }
+        if let Some(parent) = Path::new(path)
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+        {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
         let conn = Connection::open(path).map_err(|e| e.to_string())?;
-        let db = Db { conn: Mutex::new(conn) };
+        conn.busy_timeout(std::time::Duration::from_secs(5))
+            .map_err(|e| e.to_string())?;
+        let db = Db {
+            conn: Mutex::new(conn),
+        };
         db.migrate()?;
         Ok(db)
     }
@@ -26,6 +33,8 @@ impl Db {
         c.execute_batch(
             r#"
             PRAGMA journal_mode = WAL;
+            PRAGMA secure_delete = ON;
+            BEGIN IMMEDIATE;
             CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
             INSERT OR IGNORE INTO meta(key, value) VALUES ('seq', '0');
             CREATE TABLE IF NOT EXISTS records (
@@ -38,6 +47,8 @@ impl Db {
                 seq INTEGER NOT NULL
             );
             CREATE INDEX IF NOT EXISTS records_seq ON records(seq);
+            CREATE INDEX IF NOT EXISTS records_kind_live ON records(kind, deleted);
+            UPDATE records SET data = '{}' WHERE kind = 'clip' AND deleted = 1 AND data <> '{}';
             CREATE TABLE IF NOT EXISTS notices (
                 id TEXT PRIMARY KEY,
                 level TEXT NOT NULL,
@@ -47,79 +58,246 @@ impl Db {
                 created_at INTEGER NOT NULL,
                 seq INTEGER NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS workspace_state (
+                key TEXT PRIMARY KEY,
+                data TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS phone_drop_tokens (
+                digest BLOB PRIMARY KEY,
+                expires_at INTEGER NOT NULL,
+                remaining INTEGER NOT NULL CHECK (remaining > 0)
+            );
+            CREATE TABLE IF NOT EXISTS shelf_files (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                mime_type TEXT NOT NULL,
+                size INTEGER NOT NULL,
+                uploaded_at INTEGER NOT NULL,
+                expires_at INTEGER NOT NULL,
+                contents BLOB NOT NULL CHECK (size = length(contents))
+            );
+            CREATE INDEX IF NOT EXISTS shelf_files_expiry ON shelf_files(expires_at);
+            COMMIT;
             "#,
         )
         .map_err(|e| e.to_string())
     }
 
+    pub(crate) fn transaction<T>(
+        &self,
+        operation: impl FnOnce(&Transaction<'_>) -> Result<T, ApiError>,
+    ) -> Result<T, ApiError> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let result = operation(&tx)?;
+        tx.commit()?;
+        Ok(result)
+    }
+
+    pub(crate) fn read<T>(
+        &self,
+        operation: impl FnOnce(&Connection) -> Result<T, ApiError>,
+    ) -> Result<T, ApiError> {
+        operation(&self.conn.lock().unwrap())
+    }
+
+    pub(crate) fn state<T: DeserializeOwned>(
+        conn: &Connection,
+        key: &str,
+    ) -> Result<Option<T>, ApiError> {
+        let data: Option<String> = conn
+            .query_row(
+                "SELECT data FROM workspace_state WHERE key = ?1",
+                [key],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(data.map(|data| serde_json::from_str(&data)).transpose()?)
+    }
+
+    pub(crate) fn save_state(
+        conn: &Connection,
+        key: &str,
+        value: &impl Serialize,
+    ) -> Result<(), ApiError> {
+        conn.execute(
+            "INSERT INTO workspace_state(key, data) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET data = excluded.data",
+            params![key, serde_json::to_string(value)?],
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn checkpoint(&self) -> Result<(), ApiError> {
+        self.read(|conn| {
+            conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")?;
+            Ok(())
+        })
+    }
+
     pub fn next_seq(c: &Connection) -> Result<i64, String> {
         let cur: i64 = c
-            .query_row("SELECT CAST(value AS INTEGER) FROM meta WHERE key='seq'", [], |r| r.get(0))
+            .query_row(
+                "SELECT CAST(value AS INTEGER) FROM meta WHERE key='seq'",
+                [],
+                |r| r.get(0),
+            )
             .map_err(|e| e.to_string())?;
         let next = cur + 1;
-        c.execute("UPDATE meta SET value=?1 WHERE key='seq'", params![next.to_string()])
-            .map_err(|e| e.to_string())?;
+        c.execute(
+            "UPDATE meta SET value=?1 WHERE key='seq'",
+            params![next.to_string()],
+        )
+        .map_err(|e| e.to_string())?;
         Ok(next)
     }
 
-    /// Merge records with LWW. Returns accepted seqs, rejected ids and accepted seq-records.
-    pub fn push(&self, records: Vec<Record>) -> Result<(PushResponse, Vec<SeqRecord>), String> {
-        let mut c = self.conn.lock().unwrap();
-        let tx = c.transaction().map_err(|e| e.to_string())?;
-        let mut resp = PushResponse::default();
-        let mut accepted = Vec::new();
-        for rec in records {
-            let existing = tx
-                .query_row(
+    fn record_at(row: &rusqlite::Row<'_>, offset: usize) -> rusqlite::Result<Record> {
+        let raw: String = row.get(offset + 5)?;
+        let data = serde_json::from_str(&raw).map_err(|error| {
+            rusqlite::Error::FromSqlConversionFailure(
+                offset + 5,
+                rusqlite::types::Type::Text,
+                Box::new(error),
+            )
+        })?;
+        Ok(Record {
+            id: row.get(offset)?,
+            kind: row.get(offset + 1)?,
+            updated_at: row.get(offset + 2)?,
+            deleted: row.get::<_, i64>(offset + 3)? != 0,
+            device_id: row.get(offset + 4)?,
+            data,
+        })
+    }
+
+    fn write_record(tx: &Transaction<'_>, record: Record) -> Result<SeqRecord, ApiError> {
+        let seq = Self::next_seq(tx).map_err(ApiError::internal)?;
+        tx.execute(
+            "INSERT INTO records(id, kind, updated_at, deleted, device_id, data, seq)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(id) DO UPDATE SET kind=excluded.kind, updated_at=excluded.updated_at,
+               deleted=excluded.deleted, device_id=excluded.device_id, data=excluded.data, seq=excluded.seq",
+            params![record.id, record.kind, record.updated_at, record.deleted, record.device_id,
+                serde_json::to_string(&record.data)?, seq],
+        )?;
+        Ok(SeqRecord { record, seq })
+    }
+
+    /// The write, cursor allocation and clipboard retention use one transaction.
+    pub fn push(
+        &self,
+        records: Vec<Record>,
+        now: i64,
+        clip_limit: usize,
+    ) -> Result<(PushResponse, Vec<SeqRecord>), ApiError> {
+        self.transaction(|tx| {
+            let mut response = PushResponse::default();
+            let mut accepted = Vec::new();
+            for mut record in records {
+                let private = record.kind == "clip" && crate::clipboard::private(&record.data);
+                if record.kind == "clip" {
+                    crate::clipboard::sanitize(&mut record, now);
+                }
+                let existing = tx.query_row(
                     "SELECT id, kind, updated_at, deleted, device_id, data FROM records WHERE id=?1",
-                    params![rec.id],
-                    |r| {
-                        Ok(Record {
-                            id: r.get(0)?,
-                            kind: r.get(1)?,
-                            updated_at: r.get(2)?,
-                            deleted: r.get::<_, i64>(3)? != 0,
-                            device_id: r.get(4)?,
-                            data: serde_json::from_str(&r.get::<_, String>(5)?).unwrap_or(serde_json::json!({})),
-                        })
+                    [&record.id], |row| Self::record_at(row, 0),
+                ).optional()?;
+                if let Some(old) = existing {
+                    let forbidden = record.kind != old.kind || (old.kind == "clip" && old.deleted);
+                    if forbidden || !private && !record.wins_over(&old) {
+                        response.rejected.push(record.id);
+                        continue;
+                    }
+                    if private && !record.wins_over(&old) {
+                        record.updated_at = now.max(old.updated_at.saturating_add(1));
+                        record.device_id = "panel-server".into();
+                    }
+                }
+                let changed = Self::write_record(tx, record)?;
+                response.seqs.push(SeqEntry { id: changed.record.id.clone(), seq: changed.seq });
+                accepted.push(changed);
+            }
+            accepted.extend(Self::prune(tx, now, clip_limit, None)?);
+            Ok((response, accepted))
+        })
+    }
+
+    fn prune(
+        tx: &Transaction<'_>,
+        now: i64,
+        limit: usize,
+        clear: Option<bool>,
+    ) -> Result<Vec<SeqRecord>, ApiError> {
+        let mut query = tx.prepare(
+            "WITH live AS (
+                SELECT id, updated_at,
+                    json_type(data, '$.pinned') IS 'true' AS pinned,
+                    (coalesce(json_type(data, '$.expiresAt') = 'integer'
+                        AND json_extract(data, '$.expiresAt') <= ?1, 0)
+                    OR json_type(data, '$.sensitive') IS 'true'
+                    OR json_type(data, '$.redacted') IS 'true') AS expired_or_private
+                FROM records WHERE kind = 'clip' AND deleted = 0
+             ), ranked AS (
+                SELECT *, row_number() OVER (ORDER BY expired_or_private, pinned DESC, updated_at DESC, id) AS rank
+                FROM live
+             )
+             SELECT id, updated_at FROM ranked
+             WHERE expired_or_private OR rank > ?2 OR (?3 AND (?4 OR NOT pinned))
+             ORDER BY rank DESC"
+        )?;
+        let entries = query
+            .query_map(
+                params![now, limit, clear.is_some(), clear.unwrap_or(false)],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
+            )?
+            .collect::<Result<Vec<_>, _>>()?;
+        entries
+            .into_iter()
+            .map(|(id, updated_at)| {
+                Self::write_record(
+                    tx,
+                    Record {
+                        id,
+                        kind: "clip".into(),
+                        updated_at: now.max(updated_at.saturating_add(1)),
+                        deleted: true,
+                        device_id: "panel-server".into(),
+                        data: serde_json::json!({}),
                     },
                 )
-                .optional()
-                .map_err(|e| e.to_string())?;
-            if let Some(old) = &existing {
-                if !rec.wins_over(old) {
-                    resp.rejected.push(rec.id);
-                    continue;
-                }
-            }
-            let seq = Self::next_seq(&tx)?;
-            tx.execute(
-                "INSERT INTO records(id, kind, updated_at, deleted, device_id, data, seq)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-                 ON CONFLICT(id) DO UPDATE SET kind=excluded.kind, updated_at=excluded.updated_at,
-                   deleted=excluded.deleted, device_id=excluded.device_id, data=excluded.data, seq=excluded.seq",
-                params![
-                    rec.id,
-                    rec.kind,
-                    rec.updated_at,
-                    rec.deleted as i64,
-                    rec.device_id,
-                    serde_json::to_string(&rec.data).unwrap_or_else(|_| "{}".into()),
-                    seq
-                ],
-            )
-            .map_err(|e| e.to_string())?;
-            resp.seqs.push(SeqEntry { id: rec.id.clone(), seq });
-            accepted.push(SeqRecord { seq, record: rec });
-        }
-        tx.commit().map_err(|e| e.to_string())?;
-        Ok((resp, accepted))
+            })
+            .collect()
+    }
+
+    pub(crate) fn prune_clips(
+        &self,
+        now: i64,
+        limit: usize,
+        clear: Option<bool>,
+    ) -> Result<Vec<SeqRecord>, ApiError> {
+        self.transaction(|tx| Self::prune(tx, now, limit, clear))
+    }
+
+    pub(crate) fn live_clip_event(&self, change: &SeqRecord, now: i64) -> Result<bool, ApiError> {
+        self.read(|conn| {
+            let live = conn.query_row(
+                "SELECT 1 FROM records WHERE id = ?1 AND seq = ?2 AND deleted = 0
+                 AND (json_type(data, '$.expiresAt') IS NOT 'integer' OR json_extract(data, '$.expiresAt') > ?3)",
+                params![change.record.id, change.seq, now], |_| Ok(()),
+            ).optional()?;
+            Ok(live.is_some())
+        })
     }
 
     pub fn cursor(&self) -> Result<i64, String> {
         let c = self.conn.lock().unwrap();
-        c.query_row("SELECT CAST(value AS INTEGER) FROM meta WHERE key='seq'", [], |r| r.get(0))
-            .map_err(|e| e.to_string())
+        c.query_row(
+            "SELECT CAST(value AS INTEGER) FROM meta WHERE key='seq'",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(|e| e.to_string())
     }
 
     pub fn pull(&self, since: i64) -> Result<PullResponse, String> {
@@ -131,14 +309,7 @@ impl Db {
             .query_map(params![since], |r| {
                 Ok(SeqRecord {
                     seq: r.get(0)?,
-                    record: Record {
-                        id: r.get(1)?,
-                        kind: r.get(2)?,
-                        updated_at: r.get(3)?,
-                        deleted: r.get::<_, i64>(4)? != 0,
-                        device_id: r.get(5)?,
-                        data: serde_json::from_str(&r.get::<_, String>(6)?).unwrap_or(serde_json::json!({})),
-                    },
+                    record: Self::record_at(r, 1)?,
                 })
             })
             .map_err(|e| e.to_string())?;
@@ -159,23 +330,18 @@ impl Db {
             .prepare("SELECT id, kind, updated_at, deleted, device_id, data FROM records WHERE kind=?1 AND deleted=0 ORDER BY id ASC")
             .map_err(|e| e.to_string())?;
         let rows = stmt
-            .query_map(params![kind], |r| {
-                Ok(Record {
-                    id: r.get(0)?,
-                    kind: r.get(1)?,
-                    updated_at: r.get(2)?,
-                    deleted: r.get::<_, i64>(3)? != 0,
-                    device_id: r.get(4)?,
-                    data: serde_json::from_str(&r.get::<_, String>(5)?).unwrap_or(serde_json::json!({})),
-                })
-            })
+            .query_map(params![kind], |row| Self::record_at(row, 0))
             .map_err(|e| e.to_string())?;
-        rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())
     }
 }
 
 impl Db {
-    pub fn insert_notice(&self, n: &crate::notices::Notice) -> Result<crate::notices::Notice, String> {
+    pub fn insert_notice(
+        &self,
+        n: &crate::notices::Notice,
+    ) -> Result<crate::notices::Notice, String> {
         let mut c = self.conn.lock().unwrap();
         let tx = c.transaction().map_err(|e| e.to_string())?;
         let seq = Self::next_seq(&tx)?;
@@ -207,6 +373,7 @@ impl Db {
                 })
             })
             .map_err(|e| e.to_string())?;
-        rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())
     }
 }

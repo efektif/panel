@@ -1,4 +1,6 @@
 {
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://panel.local/protocol/events.json",
   "description": "WebSocket and REST event shapes pushed by the panel server.",
   "events": {
     "hello": {
@@ -48,6 +50,26 @@
           }
         }
       }
+    },
+    "focus.state": {
+      "type": "object",
+      "required": ["type", "state"],
+      "properties": { "type": { "const": "focus.state" }, "state": { "$ref": "workspace.json#/$defs/focusState" } }
+    },
+    "prayer.state": {
+      "type": "object",
+      "required": ["type", "state"],
+      "properties": { "type": { "const": "prayer.state" }, "state": { "$ref": "workspace.json#/$defs/prayerState" } }
+    },
+    "media.state": {
+      "type": "object",
+      "required": ["type", "state"],
+      "properties": { "type": { "const": "media.state" }, "state": { "$ref": "workspace.json#/$defs/mediaState" } }
+    },
+    "shelf.changed": {
+      "type": "object",
+      "required": ["type"],
+      "properties": { "type": { "const": "shelf.changed" } }
     },
     "usage.summary": {
       "type": "object",

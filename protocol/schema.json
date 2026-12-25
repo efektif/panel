@@ -20,6 +20,38 @@
         "deleted": { "type": "boolean" },
         "deviceId": { "$ref": "#/definitions/deviceId" },
         "data": { "type": "object" }
+      },
+      "allOf": [
+        {
+          "if": { "properties": { "kind": { "const": "task" }, "deleted": { "const": false } } },
+          "then": { "properties": { "data": { "$ref": "#/definitions/task" } } }
+        },
+        {
+          "if": { "properties": { "kind": { "const": "note" }, "deleted": { "const": false } } },
+          "then": { "properties": { "data": { "$ref": "#/definitions/note" } } }
+        },
+        {
+          "if": { "properties": { "kind": { "const": "clip" }, "deleted": { "const": false } } },
+          "then": { "properties": { "data": { "$ref": "#/definitions/clip" } } }
+        }
+      ]
+    },
+    "syncPushResponse": {
+      "type": "object",
+      "required": ["seqs", "rejected"],
+      "properties": {
+        "seqs": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["id", "seq"],
+            "properties": {
+              "id": { "$ref": "#/definitions/recordId" },
+              "seq": { "type": "integer", "minimum": 1 }
+            }
+          }
+        },
+        "rejected": { "type": "array", "items": { "$ref": "#/definitions/recordId" } }
       }
     },
     "task": {
@@ -27,18 +59,26 @@
       "properties": {
         "title": { "type": "string" },
         "done": { "type": "boolean" },
-        "due": { "type": ["integer", "null"] },
+        "due": { "oneOf": [{ "$ref": "#/definitions/timestamp" }, { "type": "null" }] },
+        "pinned": { "type": "boolean" },
         "priority": { "enum": ["low", "normal", "high"] }
       }
     },
     "note": {
       "type": "object",
-      "properties": { "title": { "type": "string" }, "body": { "type": "string" } }
+      "properties": { "title": { "type": "string" }, "body": { "type": "string" }, "pinned": { "type": "boolean" } }
     },
     "clip": {
       "type": "object",
-      "description": "Clipboard history entry. Never contains passwords or concealed pasteboard types.",
-      "properties": { "text": { "type": "string", "maxLength": 8000 }, "source": { "type": "string" } }
+      "description": "Set sensitive or redacted to true to persist only a tombstone. The client should skip concealed clipboard entries.",
+      "properties": {
+        "text": { "type": "string", "minLength": 1, "maxLength": 8000 },
+        "source": { "type": "string", "maxLength": 200 },
+        "pinned": { "type": "boolean" },
+        "expiresAt": { "oneOf": [{ "$ref": "#/definitions/timestamp" }, { "type": "null" }] },
+        "sensitive": { "type": "boolean", "writeOnly": true },
+        "redacted": { "type": "boolean", "writeOnly": true }
+      }
     },
     "focusSession": {
       "type": "object",
@@ -130,9 +170,11 @@
       "required": ["deviceId", "records"],
       "properties": {
         "deviceId": { "$ref": "#/definitions/deviceId" },
-        "records": { "type": "array", "items": { "$ref": "#/definitions/syncRecord" } }
+        "records": { "type": "array", "maxItems": 5000, "items": { "$ref": "#/definitions/syncRecord" } }
       }
     },
+    "syncPushResponse": { "$ref": "#/definitions/syncPushResponse" },
+    "workspace": { "$ref": "workspace.json" },
     "syncPullResponse": {
       "type": "object",
       "required": ["cursor", "records"],

@@ -1,0 +1,79 @@
+{
+  "focus": {
+    "revision": 1,
+    "mode": "focus",
+    "durationSeconds": 1500,
+    "remainingMs": 1495000,
+    "endsAt": 1798161900000,
+    "sessionCount": 3,
+    "sessionsToday": 1,
+    "dailyGoal": 4,
+    "goalDate": "2026-12-25",
+    "timezone": "Asia/Jakarta",
+    "serverNow": 1798160405000
+  },
+  "focusCommand": { "expectedRevision": 1, "action": "pause" },
+  "clipboard": {
+    "records": [
+      {
+        "id": "clip-a1", "kind": "clip", "updatedAt": 1798160404000,
+        "deleted": false, "deviceId": "mac",
+        "data": { "text": "Build checklist", "pinned": true, "expiresAt": null }
+      }
+    ]
+  },
+  "clipboardClear": { "cleared": 1 },
+  "shelf": {
+    "files": [
+      {
+        "id": "aa0123456789aa0123456789aa012345", "name": "photo.jpg", "mimeType": "image/jpeg",
+        "sizeBytes": 125829, "uploadedAt": 1798160402000, "expiresAt": 1798246802000
+      }
+    ]
+  },
+  "dropRequest": { "ttlSeconds": 300, "maxUses": 1 },
+  "dropToken": {
+    "uploadUrl": "https://panel.example/drop/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+    "expiresAt": 1798160705000,
+    "maxUses": 1,
+    "maxFileBytes": 10485760
+  },
+  "prayer": {
+    "location": {
+      "city": "Jakarta", "latitude": -6.17, "longitude": 106.83,
+      "timezone": "Asia/Jakarta", "method": "kemenag", "hanafiAsr": false, "ramadan": false, "elevationMeters": 10
+    },
+    "date": "2026-12-25",
+    "times": [
+      { "name": "imsak", "at": 1798147380000, "estimated": false },
+      { "name": "fajr", "at": 1798147980000, "estimated": false },
+      { "name": "sunrise", "at": 1798152480000, "estimated": false },
+      { "name": "dhuhr", "at": 1798174080000, "estimated": false },
+      { "name": "asr", "at": 1798186320000, "estimated": false },
+      { "name": "maghrib", "at": 1798196580000, "estimated": false },
+      { "name": "isha", "at": 1798201200000, "estimated": false }
+    ],
+    "nextPrayer": { "name": "dhuhr", "at": 1798174080000, "estimated": false },
+    "countdownSeconds": 13675,
+    "serverNow": 1798160405000
+  },
+  "media": {
+    "deviceId": "linux", "playback": "playing", "trackId": "local:track-1",
+    "title": "Example Track", "artist": "Example Artist", "album": null,
+    "durationMs": 210000, "positionMs": 83000,
+    "lyrics": { "lrclibId": 123, "instrumental": false, "hasSyncedLyrics": true },
+    "updatedAt": 1798160405000, "expiresAt": 1798160495000
+  },
+  "license": {
+    "tier": "free", "multiDeviceSync": true, "clipboardLimit": 500, "extendedHistory": false,
+    "customAlertWebhooks": false, "teamServerMonitoring": false,
+    "plannedProFeatures": ["custom_alert_webhooks", "team_server_monitoring"]
+  },
+  "checkout": {
+    "options": [
+      { "provider": "piti.id", "method": "qris", "url": "https://checkout.example/panel" },
+      { "provider": "telegram", "method": "telegram", "url": "https://t.me/example" }
+    ]
+  },
+  "error": { "error": "unsupported_file_type" }
+}

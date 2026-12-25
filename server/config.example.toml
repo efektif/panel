@@ -5,6 +5,12 @@ bind = "100.64.0.1:8787"
 
 db_path = "/var/lib/panel/panel.db"
 
+# Daily goal calendar for the shared focus timer.
+focus_timezone = "UTC"
+
+# Configure a private origin reachable by phones to enable Phone Drop.
+# phone_drop_origin = "https://panel.example.ts.net"
+
 # sha256 hex of the shared bearer token(s). Generate:
 #   TOKEN=$(openssl rand -hex 32)
 #   printf '%s' "$TOKEN" | sha256sum

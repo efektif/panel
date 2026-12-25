@@ -7,6 +7,7 @@ Wants=network-online.target
 Type=simple
 User=panel
 Group=panel
+UMask=0077
 ExecStart=/usr/local/bin/panel-server /etc/panel/config.toml
 Restart=on-failure
 RestartSec=3
@@ -17,6 +18,7 @@ ReadWritePaths=/var/lib/panel
 # Read-only access to /proc, journal, logs is enough for the monitor.
 PrivateTmp=true
 Environment=RUST_LOG=panel_server=info
+EnvironmentFile=-/etc/panel/billing.env
 
 [Install]
 WantedBy=multi-user.target

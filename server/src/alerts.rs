@@ -5,6 +5,7 @@ use crate::monitor::{now_ms, Sample};
 use crate::notices::Notice;
 
 /// Sliding-window alert evaluator with per-rule debounce.
+#[derive(Default)]
 pub struct AlertEngine {
     last_fired: HashMap<String, i64>,
     cpu_history: VecDeque<(i64, f64)>,
@@ -13,7 +14,7 @@ pub struct AlertEngine {
 
 impl AlertEngine {
     pub fn new() -> Self {
-        Self { last_fired: HashMap::new(), cpu_history: VecDeque::new(), disk_history: VecDeque::new() }
+        Self::default()
     }
 
     fn debounced(&mut self, rule: &str, cfg: &AlertConfig, now: i64) -> bool {
@@ -26,7 +27,7 @@ impl AlertEngine {
         true
     }
 
-    fn push_window<'a>(hist: &'a mut VecDeque<(i64, f64)>, now: i64, value: f64) -> &'a VecDeque<(i64, f64)> {
+    fn push_window(hist: &mut VecDeque<(i64, f64)>, now: i64, value: f64) -> &VecDeque<(i64, f64)> {
         hist.push_back((now, value));
         while let Some(&(t, _)) = hist.front() {
             if now - t > 60_000 {
@@ -55,12 +56,24 @@ impl AlertEngine {
         // Connection burst (DDoS-ish): new inbound connections per second.
         if sample.new_conn_per_sec > cfg.new_conn_burst && self.debounced("conn-burst", cfg, now) {
             let mut ips: Vec<(String, u32)> = sample.conn_by_ip.clone().into_iter().collect();
-            ips.sort_by(|a, b| b.1.cmp(&a.1));
-            let top: Vec<String> = ips.into_iter().take(3).map(|(ip, n)| format!("{ip} ({n})")).collect();
+            ips.sort_by_key(|entry| std::cmp::Reverse(entry.1));
+            let top: Vec<String> = ips
+                .into_iter()
+                .take(3)
+                .map(|(ip, n)| format!("{ip} ({n})"))
+                .collect();
             out.push(Notice::new(
                 "alert",
                 "Connection burst on server",
-                format!("{:.0} new connections/s; top sources: {}.", sample.new_conn_per_sec, if top.is_empty() { "none".into() } else { top.join(", ") }),
+                format!(
+                    "{:.0} new connections/s; top sources: {}.",
+                    sample.new_conn_per_sec,
+                    if top.is_empty() {
+                        "none".into()
+                    } else {
+                        top.join(", ")
+                    }
+                ),
                 Some("conn-burst".into()),
             ));
         }
@@ -76,11 +89,16 @@ impl AlertEngine {
             }
         }
 
-        if sample.ssh_failures_last_minute >= cfg.ssh_fail_burst && self.debounced("ssh-fail-burst", cfg, now) {
+        if sample.ssh_failures_last_minute >= cfg.ssh_fail_burst
+            && self.debounced("ssh-fail-burst", cfg, now)
+        {
             out.push(Notice::new(
                 "warn",
                 "SSH login failures",
-                format!("{} failed SSH logins in the last minute.", sample.ssh_failures_last_minute),
+                format!(
+                    "{} failed SSH logins in the last minute.",
+                    sample.ssh_failures_last_minute
+                ),
                 Some("ssh-fail-burst".into()),
             ));
         }

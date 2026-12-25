@@ -1,0 +1,222 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://panel.local/protocol/workspace.json",
+  "title": "Panel workspace API",
+  "type": "object",
+  "properties": {
+    "focus": { "$ref": "#/$defs/focusState" },
+    "focusCommand": { "$ref": "#/$defs/focusCommand" },
+    "clipboard": { "$ref": "#/$defs/clipboard" },
+    "clipboardClear": { "$ref": "#/$defs/clipboardClear" },
+    "shelf": { "$ref": "#/$defs/shelf" },
+    "dropRequest": { "$ref": "#/$defs/dropRequest" },
+    "dropToken": { "$ref": "#/$defs/dropToken" },
+    "prayer": { "$ref": "#/$defs/prayerState" },
+    "media": { "$ref": "#/$defs/mediaState" },
+    "license": { "$ref": "#/$defs/license" },
+    "checkout": { "$ref": "#/$defs/checkout" },
+    "error": { "$ref": "#/$defs/error" }
+  },
+  "$defs": {
+    "timestamp": { "$ref": "schema.json#/definitions/timestamp" },
+    "count": { "type": "integer", "minimum": 0 },
+    "timezone": { "type": "string", "description": "IANA time zone name" },
+    "activeMode": { "enum": ["focus", "short_break", "long_break"] },
+    "focusState": {
+      "type": "object",
+      "required": ["revision", "mode", "durationSeconds", "remainingMs", "endsAt", "sessionCount", "sessionsToday", "dailyGoal", "goalDate", "timezone", "serverNow"],
+      "properties": {
+        "revision": { "$ref": "#/$defs/count" },
+        "mode": { "enum": ["idle", "focus", "short_break", "long_break"] },
+        "durationSeconds": { "type": "integer", "minimum": 0, "maximum": 14400 },
+        "remainingMs": { "type": "integer", "minimum": 0, "maximum": 14400000 },
+        "endsAt": { "oneOf": [{ "$ref": "#/$defs/timestamp" }, { "type": "null" }] },
+        "sessionCount": { "$ref": "#/$defs/count" },
+        "sessionsToday": { "$ref": "#/$defs/count" },
+        "dailyGoal": { "type": "integer", "minimum": 1, "maximum": 100 },
+        "goalDate": { "type": "string", "format": "date" },
+        "timezone": { "$ref": "#/$defs/timezone" },
+        "serverNow": { "$ref": "#/$defs/timestamp" }
+      }
+    },
+    "focusCommand": {
+      "type": "object",
+      "required": ["expectedRevision", "action"],
+      "properties": {
+        "expectedRevision": { "$ref": "#/$defs/count" },
+        "action": { "enum": ["start", "pause", "reset", "complete", "set_goal"] },
+        "mode": { "$ref": "#/$defs/activeMode" },
+        "durationSeconds": { "type": "integer", "minimum": 1, "maximum": 14400 },
+        "dailyGoal": { "type": "integer", "minimum": 1, "maximum": 100 }
+      },
+      "allOf": [
+        { "if": { "properties": { "action": { "const": "set_goal" } } }, "then": { "required": ["dailyGoal"] } },
+        { "if": { "required": ["durationSeconds"] }, "then": { "required": ["mode"] } }
+      ]
+    },
+    "clipboard": {
+      "type": "object",
+      "required": ["records"],
+      "properties": { "records": { "type": "array", "items": { "$ref": "schema.json#/definitions/syncRecord" } } }
+    },
+    "clipboardClear": {
+      "type": "object",
+      "required": ["cleared"],
+      "properties": { "cleared": { "$ref": "#/$defs/count" } }
+    },
+    "shelfFile": {
+      "type": "object",
+      "required": ["id", "name", "mimeType", "sizeBytes", "uploadedAt", "expiresAt"],
+      "properties": {
+        "id": { "type": "string", "pattern": "^[0-9a-f]{32}$" },
+        "name": { "type": "string", "maxLength": 120 },
+        "mimeType": {
+          "enum": ["image/png", "image/jpeg", "image/gif", "image/webp", "image/heic", "image/avif", "application/pdf", "application/zip", "video/quicktime", "video/mp4", "text/plain"]
+        },
+        "sizeBytes": { "type": "integer", "minimum": 1, "maximum": 10485760 },
+        "uploadedAt": { "$ref": "#/$defs/timestamp" },
+        "expiresAt": { "$ref": "#/$defs/timestamp" }
+      }
+    },
+    "shelf": {
+      "type": "object",
+      "required": ["files"],
+      "properties": { "files": { "type": "array", "items": { "$ref": "#/$defs/shelfFile" } } }
+    },
+    "dropRequest": {
+      "type": "object",
+      "properties": {
+        "ttlSeconds": { "type": "integer", "minimum": 15, "maximum": 900, "default": 300 },
+        "maxUses": { "type": "integer", "minimum": 1, "maximum": 10, "default": 1 }
+      }
+    },
+    "dropToken": {
+      "type": "object",
+      "required": ["uploadUrl", "expiresAt", "maxUses", "maxFileBytes"],
+      "properties": {
+        "uploadUrl": { "type": "string", "format": "uri" },
+        "expiresAt": { "$ref": "#/$defs/timestamp" },
+        "maxUses": { "type": "integer", "minimum": 1, "maximum": 10 },
+        "maxFileBytes": { "const": 10485760 }
+      }
+    },
+    "prayerLocation": {
+      "type": "object",
+      "required": ["latitude", "longitude", "timezone"],
+      "properties": {
+        "city": { "type": ["string", "null"], "maxLength": 128 },
+        "latitude": { "type": "number", "minimum": -90, "maximum": 90 },
+        "longitude": { "type": "number", "minimum": -180, "maximum": 180 },
+        "timezone": { "$ref": "#/$defs/timezone" },
+        "method": { "enum": ["kemenag", "mwl", "isna", "umm_al_qura"], "default": "kemenag" },
+        "hanafiAsr": { "type": "boolean", "default": false },
+        "ramadan": { "type": "boolean", "default": false },
+        "elevationMeters": { "type": "integer", "minimum": 0, "maximum": 9000, "default": 0 }
+      }
+    },
+    "prayerTime": {
+      "type": "object",
+      "required": ["name", "at", "estimated"],
+      "properties": {
+        "name": { "enum": ["imsak", "fajr", "sunrise", "dhuhr", "asr", "maghrib", "isha"] },
+        "at": { "$ref": "#/$defs/timestamp" },
+        "estimated": { "type": "boolean" }
+      }
+    },
+    "prayerSchedule": {
+      "type": "object",
+      "required": ["location", "date", "times", "nextPrayer", "countdownSeconds", "serverNow"],
+      "properties": {
+        "location": { "$ref": "#/$defs/prayerLocation" },
+        "date": { "type": "string", "format": "date" },
+        "times": { "type": "array", "items": { "$ref": "#/$defs/prayerTime" } },
+        "nextPrayer": { "oneOf": [{ "$ref": "#/$defs/prayerTime" }, { "type": "null" }] },
+        "countdownSeconds": { "oneOf": [{ "$ref": "#/$defs/count" }, { "type": "null" }] },
+        "serverNow": { "$ref": "#/$defs/timestamp" }
+      }
+    },
+    "prayerState": { "oneOf": [{ "$ref": "#/$defs/prayerSchedule" }, { "type": "null" }] },
+    "mediaUpdate": {
+      "type": "object",
+      "required": ["deviceId", "playback"],
+      "properties": {
+        "deviceId": { "$ref": "schema.json#/definitions/deviceId" },
+        "playback": { "enum": ["playing", "paused", "stopped"] },
+        "trackId": { "type": ["string", "null"], "maxLength": 512 },
+        "title": { "type": ["string", "null"], "maxLength": 512 },
+        "artist": { "type": ["string", "null"], "maxLength": 512 },
+        "album": { "type": ["string", "null"], "maxLength": 512 },
+        "durationMs": { "type": ["integer", "null"], "minimum": 0, "maximum": 86400000 },
+        "positionMs": { "type": ["integer", "null"], "minimum": 0, "maximum": 86400000 },
+        "lyrics": {
+          "type": ["object", "null"],
+          "properties": {
+            "lrclibId": { "type": ["integer", "null"], "minimum": 0 },
+            "instrumental": { "type": ["boolean", "null"] },
+            "hasSyncedLyrics": { "type": ["boolean", "null"] }
+          }
+        }
+      },
+      "if": { "properties": { "playback": { "enum": ["playing", "paused"] } } },
+      "then": { "required": ["title"], "properties": { "title": { "type": "string", "minLength": 1 } } }
+    },
+    "mediaState": {
+      "oneOf": [
+        { "type": "null" },
+        {
+          "allOf": [
+            { "$ref": "#/$defs/mediaUpdate" },
+            {
+              "type": "object",
+              "required": ["updatedAt", "expiresAt"],
+              "properties": {
+                "playback": { "enum": ["playing", "paused"] },
+                "updatedAt": { "$ref": "#/$defs/timestamp" },
+                "expiresAt": { "$ref": "#/$defs/timestamp" }
+              }
+            }
+          ]
+        }
+      ]
+    },
+    "license": {
+      "type": "object",
+      "required": ["tier", "multiDeviceSync", "clipboardLimit", "extendedHistory", "customAlertWebhooks", "teamServerMonitoring", "plannedProFeatures"],
+      "properties": {
+        "tier": { "enum": ["free", "pro"] },
+        "multiDeviceSync": { "const": true },
+        "clipboardLimit": { "enum": [500, 2000] },
+        "extendedHistory": { "type": "boolean" },
+        "customAlertWebhooks": { "const": false },
+        "teamServerMonitoring": { "const": false },
+        "plannedProFeatures": {
+          "type": "array",
+          "items": { "enum": ["custom_alert_webhooks", "team_server_monitoring"] }
+        }
+      }
+    },
+    "checkout": {
+      "type": "object",
+      "required": ["options"],
+      "properties": {
+        "options": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["provider", "method", "url"],
+            "properties": {
+              "provider": { "enum": ["piti.id", "global", "telegram"] },
+              "method": { "enum": ["qris", "virtual_account", "global", "telegram"] },
+              "url": { "type": "string", "format": "uri" }
+            }
+          }
+        }
+      }
+    },
+    "error": {
+      "type": "object",
+      "required": ["error"],
+      "properties": { "error": { "type": "string" } }
+    }
+  }
+}

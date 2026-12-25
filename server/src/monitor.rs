@@ -79,7 +79,7 @@ pub fn now_ms() -> i64 {
 }
 
 /// Start the background sampler + alert loop. Uses a weak ref so tests/shutdown aren't held alive.
-pub fn spawn(state: std::sync::Weak<AppState>) {
+pub fn spawn(state: std::sync::Weak<AppState>) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut sampler = Sampler::new();
         let mut alerts = crate::alerts::AlertEngine::new();
@@ -107,7 +107,7 @@ pub fn spawn(state: std::sync::Weak<AppState>) {
             }
             let _ = st.events.send(Event::ServerState(value));
         }
-    });
+    })
 }
 
 pub async fn state_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
@@ -125,6 +125,12 @@ pub struct Sampler {
     last_tailscale: std::time::Instant,
     tailscale_peers: Vec<String>,
     sys: sysinfo::System,
+}
+
+impl Default for Sampler {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl Sampler {
@@ -151,7 +157,8 @@ impl Sampler {
 
         self.sys.refresh_cpu_usage();
         self.sys.refresh_memory();
-        self.sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
+        self.sys
+            .refresh_processes(sysinfo::ProcessesToUpdate::All, true);
         let cpu = self.sys.global_cpu_usage() as f64;
         let mem = if self.sys.total_memory() > 0 {
             self.sys.used_memory() as f64 / self.sys.total_memory() as f64 * 100.0
@@ -174,7 +181,9 @@ impl Sampler {
         let ssh_failures = self.ssh.poll(cfg);
         let (http_rps, http_mix) = match &cfg.nginx_access_log {
             Some(path) => {
-                let tail = self.http.get_or_insert_with(|| AccessLogTail::new(path.clone()));
+                let tail = self
+                    .http
+                    .get_or_insert_with(|| AccessLogTail::new(path.clone()));
                 let (n, mix) = tail.poll();
                 (Some(n as f64 / dt), mix)
             }
@@ -200,7 +209,11 @@ impl Sampler {
                 },
             })
             .collect();
-        procs.sort_by(|a, b| b.cpu.partial_cmp(&a.cpu).unwrap_or(std::cmp::Ordering::Equal));
+        procs.sort_by(|a, b| {
+            b.cpu
+                .partial_cmp(&a.cpu)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
         procs.truncate(5);
 
         let hostname = sysinfo::System::host_name().unwrap_or_else(|| "server".into());
@@ -222,7 +235,7 @@ impl Sampler {
             sockets: tcp.total,
             conn_by_ip: tcp.by_ip,
             ssh_failures_last_minute: ssh_failures,
-            http_requests_per_sec: http_rps.map(|v| round1(v)),
+            http_requests_per_sec: http_rps.map(round1),
             http_status_mix: http_mix,
             tailscale_peers: self.tailscale_peers.clone(),
             top_processes: procs,
@@ -245,10 +258,14 @@ fn read_load1() -> f64 {
 
 /// Sum rx/tx bytes across non-loopback interfaces from /proc/net/dev.
 fn read_net_bytes() -> (u64, u64) {
-    let Ok(text) = std::fs::read_to_string("/proc/net/dev") else { return (0, 0) };
+    let Ok(text) = std::fs::read_to_string("/proc/net/dev") else {
+        return (0, 0);
+    };
     let (mut rx, mut tx) = (0u64, 0u64);
     for line in text.lines().skip(2) {
-        let Some((iface, rest)) = line.split_once(':') else { continue };
+        let Some((iface, rest)) = line.split_once(':') else {
+            continue;
+        };
         let iface = iface.trim();
         if iface == "lo" {
             continue;
@@ -264,9 +281,13 @@ fn read_net_bytes() -> (u64, u64) {
 
 /// Passive TCP opens (SYN received transitioning to established) from /proc/net/snmp.
 fn read_passive_opens() -> u64 {
-    let Ok(text) = std::fs::read_to_string("/proc/net/snmp") else { return 0 };
+    let Ok(text) = std::fs::read_to_string("/proc/net/snmp") else {
+        return 0;
+    };
     let mut lines = text.lines().filter(|l| l.starts_with("Tcp:"));
-    let (Some(_hdr), Some(vals)) = (lines.next(), lines.next()) else { return 0 };
+    let (Some(_hdr), Some(vals)) = (lines.next(), lines.next()) else {
+        return 0;
+    };
     let headers: Vec<&str> = _hdr.split_whitespace().collect();
     let vals: Vec<&str> = vals.split_whitespace().collect();
     headers
@@ -285,8 +306,15 @@ struct TcpCounts {
 }
 
 fn read_proc_net_tcp() -> TcpCounts {
-    let mut out = TcpCounts { established: 0, syn_recv: 0, total: 0, by_ip: HashMap::new() };
-    let Ok(text) = std::fs::read_to_string("/proc/net/tcp") else { return out };
+    let mut out = TcpCounts {
+        established: 0,
+        syn_recv: 0,
+        total: 0,
+        by_ip: HashMap::new(),
+    };
+    let Ok(text) = std::fs::read_to_string("/proc/net/tcp") else {
+        return out;
+    };
     for line in text.lines().skip(1) {
         let cols: Vec<&str> = line.split_whitespace().collect();
         if cols.len() < 4 {
@@ -328,7 +356,9 @@ fn decode_proc_ip(local_remote: &str) -> Option<String> {
 
 fn disk_percent(path: &str) -> f64 {
     use std::ffi::CString;
-    let Ok(cpath) = CString::new(path) else { return 0.0 };
+    let Ok(cpath) = CString::new(path) else {
+        return 0.0;
+    };
     let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
     let rc = unsafe { libc::statvfs(cpath.as_ptr(), &mut stat) };
     if rc != 0 || stat.f_blocks == 0 {
@@ -340,13 +370,18 @@ fn disk_percent(path: &str) -> f64 {
 }
 
 fn read_tailscale_peers() -> Vec<String> {
-    let Ok(out) = std::process::Command::new("tailscale").args(["status", "--json"]).output() else {
+    let Ok(out) = std::process::Command::new("tailscale")
+        .args(["status", "--json"])
+        .output()
+    else {
         return vec![];
     };
     if !out.status.success() {
         return vec![];
     }
-    let Ok(v) = serde_json::from_slice::<serde_json::Value>(&out.stdout) else { return vec![] };
+    let Ok(v) = serde_json::from_slice::<serde_json::Value>(&out.stdout) else {
+        return vec![];
+    };
     let mut peers = Vec::new();
     if let Some(map) = v.get("Peer").and_then(|p| p.as_object()) {
         for p in map.values() {
@@ -376,16 +411,24 @@ struct AuthLogTail {
 
 impl AuthLogTail {
     fn new() -> Self {
-        Self { source: None, events: Default::default() }
+        Self {
+            source: None,
+            events: Default::default(),
+        }
     }
 
     fn poll(&mut self, cfg: &crate::config::Config) -> u32 {
         if self.source.is_none() {
             if let Some(path) = &cfg.auth_log {
                 let offset = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
-                self.source = Some(AuthSource::File { path: path.clone(), offset });
+                self.source = Some(AuthSource::File {
+                    path: path.clone(),
+                    offset,
+                });
             } else if std::path::Path::new("/run/systemd/system").exists() {
-                self.source = Some(AuthSource::Journal { last_ts: now_ms() / 1000 - 60 });
+                self.source = Some(AuthSource::Journal {
+                    last_ts: now_ms() / 1000 - 60,
+                });
             } else {
                 self.source = Some(AuthSource::None);
             }
@@ -399,7 +442,10 @@ impl AuthLogTail {
                         let slice = &content[offset as usize..];
                         let text = String::from_utf8_lossy(slice);
                         for line in text.lines() {
-                            if line.contains("Failed password") || line.contains("Invalid user") || line.contains("Failed publickey") {
+                            if line.contains("Failed password")
+                                || line.contains("Invalid user")
+                                || line.contains("Failed publickey")
+                            {
                                 self.events.push_back(now);
                             }
                         }
@@ -411,17 +457,32 @@ impl AuthLogTail {
             Some(AuthSource::Journal { last_ts }) => {
                 let since = last_ts.max(now / 1000 - 120);
                 if let Ok(out) = std::process::Command::new("journalctl")
-                    .args(["-u", "ssh", "-u", "sshd", "--since", &format!("@{since}"), "--no-pager", "-o", "cat"])
+                    .args([
+                        "-u",
+                        "ssh",
+                        "-u",
+                        "sshd",
+                        "--since",
+                        &format!("@{since}"),
+                        "--no-pager",
+                        "-o",
+                        "cat",
+                    ])
                     .output()
                 {
                     let text = String::from_utf8_lossy(&out.stdout);
                     for line in text.lines() {
-                        if line.contains("Failed password") || line.contains("Invalid user") || line.contains("Failed publickey") {
+                        if line.contains("Failed password")
+                            || line.contains("Invalid user")
+                            || line.contains("Failed publickey")
+                        {
                             self.events.push_back(now);
                         }
                     }
                 }
-                self.source = Some(AuthSource::Journal { last_ts: now / 1000 });
+                self.source = Some(AuthSource::Journal {
+                    last_ts: now / 1000,
+                });
             }
             other => self.source = other,
         }
@@ -446,7 +507,12 @@ struct AccessLogTail {
 impl AccessLogTail {
     fn new(path: String) -> Self {
         let offset = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-        Self { path, offset, count: 0, mix: HashMap::new() }
+        Self {
+            path,
+            offset,
+            count: 0,
+            mix: HashMap::new(),
+        }
     }
 
     fn poll(&mut self) -> (u64, HashMap<String, u32>) {
@@ -462,7 +528,8 @@ impl AccessLogTail {
                     if let Some(idx) = line.rfind("\" ") {
                         if let Some(code) = line[idx + 2..].split_whitespace().next() {
                             if code.len() == 3 && code.chars().all(|c| c.is_ascii_digit()) {
-                                *mix.entry(code.chars().take(1).collect::<String>() + "xx").or_insert(0) += 1;
+                                *mix.entry(code.chars().take(1).collect::<String>() + "xx")
+                                    .or_insert(0) += 1;
                             }
                         }
                     }
@@ -498,26 +565,53 @@ pub fn push_record_notices(state: &Arc<AppState>, accepted: &[SeqRecord]) {
         let cfg = &state.config.alerts;
         match sr.record.kind.as_str() {
             "ai_usage" => {
-                let provider = sr.record.data.get("provider").and_then(|v| v.as_str()).unwrap_or("ai");
-                let pct = sr.record.data.get("percentUsed").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                let provider = sr
+                    .record
+                    .data
+                    .get("provider")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("ai");
+                let pct = sr
+                    .record
+                    .data
+                    .get("percentUsed")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(0.0);
                 if pct >= cfg.ai_percent_used {
                     let n = crate::notices::Notice::new(
                         "warn",
                         format!("{provider} plan at {pct:.0}%"),
-                        format!("Only {} left before the limit resets.", 100.0 - pct.min(100.0)),
+                        format!(
+                            "Only {} left before the limit resets.",
+                            100.0 - pct.min(100.0)
+                        ),
                         Some("ai-plan-near-limit".into()),
                     );
                     let _ = crate::notices::store_and_broadcast(state, n);
                 }
             }
             "usage_day" => {
-                let hours = sr.record.data.get("activeSeconds").and_then(|v| v.as_f64()).unwrap_or(0.0) / 3600.0;
+                let hours = sr
+                    .record
+                    .data
+                    .get("activeSeconds")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(0.0)
+                    / 3600.0;
                 if hours >= cfg.active_hours_target {
-                    let date = sr.record.data.get("date").and_then(|v| v.as_str()).unwrap_or("");
+                    let date = sr
+                        .record
+                        .data
+                        .get("date")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
                     let n = crate::notices::Notice::new(
                         "info",
                         format!("{hours:.1}h active today"),
-                        format!("You passed your {:.0}h active-hours target on {date}.", cfg.active_hours_target),
+                        format!(
+                            "You passed your {:.0}h active-hours target on {date}.",
+                            cfg.active_hours_target
+                        ),
                         Some("active-hours-target".into()),
                     );
                     let _ = crate::notices::store_and_broadcast(state, n);
