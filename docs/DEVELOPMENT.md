@@ -21,8 +21,13 @@ cargo test --manifest-path server/Cargo.toml
 ## Build clients
 
 ```sh
-swift build --package-path mac
+swift build --package-path mac    # macOS only
+swift test --package-path mac     # PanelCore, also runs on Linux
+node --test linux/tests/          # plugin helpers
+omarchy plugin validate linux/omarchy-plugin
 ```
+
+`mac/Sources/PanelCore` holds the protocol types, HTTP client, merge rule, focus timer, lyrics parser and city list without any Apple framework. `mac/Sources/Panel` is the app. The Omarchy plugin keeps the same helpers in `linux/omarchy-plugin/lib/`, one shared `Store.qml`, and one file per page. Change a rule in both.
 
 ## Protocol changes
 
@@ -60,7 +65,7 @@ The SQLite database stores shelf blobs, token digests, and workspace data with W
 
 - Run once: `scripts/release.sh --init-keys`. Creates an Ed25519 update key in `~/.config/panel/keys/` and a local self-signed "Panel Local" code-signing identity (Keychain).
 - **macOS**: app signed with `codesign --sign "Panel Local"` + hardened runtime. Apple *notarization* needs the paid Developer Program; without it Gatekeeper warns on first launch only (right-click → Open). Auto-update is a built-in Ed25519 updater (CryptoKit): the app downloads `<server>/releases/Panel-<ver>.zip`, verifies SHA-256 + signature against the public key embedded in `Info.plist` (`PanelUpdatePublicKey`), verifies the new bundle with `codesign --verify --deep --strict`, then swaps `~/Applications/Panel.app` and relaunches. No Sparkle dependency.
-- **Omarchy**: release tarball is Ed25519-signed (`~/.config/panel/update-pubkey.pem`); `~/.local/bin/panel-update` verifies checksum + signature before replacing `~/.config/omarchy/plugins/panel/` and restarting the shell. Daily systemd user timer + "Check updates" in the popout.
+- **Omarchy**: release tarball is Ed25519-signed (`~/.config/panel/update-pubkey.pem`); `~/.local/bin/panel-update` verifies checksum + signature before replacing `~/.config/omarchy/plugins/morizkay.panel/` and restarting the shell. Daily systemd user timer + "Check updates" in the popout.
 - Release: `PANEL_RELEASE_HOST=user@server scripts/release.sh 0.2.0` builds, signs, packages, writes `manifest.json` + `appcast.xml`, and rsyncs into `/var/lib/panel/releases`.
 - Signing keys are never committed (see `.gitignore`).
 
