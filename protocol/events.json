@@ -11,6 +11,7 @@
     "record.changed": {
       "type": "object",
       "required": ["type", "record", "seq"],
+      "examples": [{ "type": "record.changed", "seq": 42, "record": { "id": "capture-1", "kind": "task", "updatedAt": 1798228800000, "deleted": false, "deviceId": "panel-server", "data": { "title": "Check uptime", "done": false, "pinned": true } } }],
       "properties": {
         "type": { "const": "record.changed" },
         "seq": { "type": "integer" },
@@ -24,6 +25,8 @@
         "type": { "const": "server.state" },
         "state": {
           "type": "object",
+          "required": ["ts", "services", "snoozes"],
+          "examples": [{ "ts": 1798228800000, "services": [{ "name": "caddy.service", "state": "active", "checked_at": 1798228800000 }], "snoozes": [{ "rule": "all", "until": 1798230600000 }] }],
           "properties": {
             "ts": { "type": "integer" },
             "hostname": { "type": "string" },
@@ -46,6 +49,8 @@
               "type": "array",
               "items": { "type": "object", "properties": { "name": { "type": "string" }, "cpu": { "type": "number" }, "mem": { "type": "number" } } }
             },
+            "services": { "type": "array", "maxItems": 20, "items": { "$ref": "schema.json#/definitions/serviceHealth" } },
+            "snoozes": { "type": "array", "items": { "$ref": "schema.json#/definitions/snooze" } },
             "recentNotices": { "type": "array", "items": { "type": "object" } }
           }
         }

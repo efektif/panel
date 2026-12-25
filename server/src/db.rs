@@ -58,6 +58,10 @@ impl Db {
                 created_at INTEGER NOT NULL,
                 seq INTEGER NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS snoozes (
+                rule TEXT PRIMARY KEY,
+                until_ms INTEGER NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS workspace_state (
                 key TEXT PRIMARY KEY,
                 data TEXT NOT NULL
@@ -182,6 +186,23 @@ impl Db {
                 serde_json::to_string(&record.data)?, seq],
         )?;
         Ok(SeqRecord { record, seq })
+    }
+
+    pub(crate) fn capture(&self, record: Record) -> Result<(SeqRecord, bool), ApiError> {
+        self.transaction(|tx| {
+            let existing = tx.query_row(
+                "SELECT id, kind, updated_at, deleted, device_id, data, seq FROM records WHERE id = ?1",
+                [&record.id],
+                |row| Ok(SeqRecord { record: Self::record_at(row, 0)?, seq: row.get(6)? }),
+            ).optional()?;
+            if let Some(existing) = existing {
+                if existing.record.kind != record.kind {
+                    return Err(ApiError(axum::http::StatusCode::CONFLICT, "capture_kind_conflict"));
+                }
+                return Ok((existing, false));
+            }
+            Ok((Self::write_record(tx, record)?, true))
+        })
     }
 
     /// The write, cursor allocation and clipboard retention use one transaction.

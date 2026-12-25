@@ -1,13 +1,16 @@
 use axum::extract::State;
 use axum::http::header;
-use axum::response::IntoResponse;
 use axum::Json;
 use serde_json::json;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use crate::alerts;
 use crate::model::SeqRecord;
+use crate::notices::{self, Notice};
+use crate::security::ApiError;
 use crate::{AppState, Event};
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Sample {
@@ -66,7 +69,7 @@ pub struct MonitorState {
 impl MonitorState {
     pub fn new() -> Self {
         Self {
-            last: std::sync::Mutex::new(json!({ "ts": now_ms() })),
+            last: std::sync::Mutex::new(json!({ "ts": now_ms(), "services": [] })),
         }
     }
 }
@@ -82,37 +85,146 @@ pub fn now_ms() -> i64 {
 pub fn spawn(state: std::sync::Weak<AppState>) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut sampler = Sampler::new();
-        let mut alerts = crate::alerts::AlertEngine::new();
-        let mut tick = tokio::time::interval(std::time::Duration::from_secs(2));
+        let mut engine = alerts::AlertEngine::new();
+        let mut services = Vec::new();
+        let mut next_service_check = Instant::now();
+        let mut tick = tokio::time::interval(Duration::from_secs(2));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tick.tick().await;
             let Some(st) = state.upgrade() else { break };
-            let cfg = st.config.clone();
-            let mut sample = match sampler.sample(&cfg).await {
-                Ok(s) => s,
-                Err(e) => {
-                    tracing::warn!("monitor sample failed: {e}");
+            let cfg = &st.config;
+            let mut sample = match sampler.sample(cfg).await {
+                Ok(sample) => sample,
+                Err(error) => {
+                    tracing::warn!("monitor sample failed: {error}");
                     continue;
                 }
             };
-            let recent = st.db.recent_notices(10).unwrap_or_default();
-            sample.recent_notices = recent;
-            let value = serde_json::to_value(&sample).unwrap_or_else(|_| json!({}));
-            *st.monitor.last.lock().unwrap() = value.clone();
-
-            for notice in alerts.evaluate(&sample, &cfg.alerts) {
-                if let Ok(saved) = st.db.insert_notice(&notice) {
-                    let _ = st.events.send(Event::Notice(saved));
-                }
+            let mut service_notices = Vec::new();
+            if Instant::now() >= next_service_check && !cfg.monitor.systemd_units.is_empty() {
+                let checked = futures_util::future::join_all(
+                    cfg.monitor
+                        .systemd_units
+                        .iter()
+                        .map(|unit| check_service(unit)),
+                )
+                .await;
+                service_notices = service_transitions(&services, &checked);
+                services = checked;
+                next_service_check = Instant::now() + Duration::from_secs(15);
             }
-            let _ = st.events.send(Event::ServerState(value));
+
+            let _mutation = st.mutations.lock().unwrap();
+            let now = now_ms();
+            match alerts::active(&st, now) {
+                Ok(snoozes) => {
+                    for notice in engine
+                        .evaluate(&sample, &cfg.alerts, &snoozes, now)
+                        .into_iter()
+                        .chain(service_notices.into_iter().filter(|notice| {
+                            !alerts::is_snoozed(&snoozes, notice.rule.as_deref().unwrap_or(""), now)
+                        }))
+                    {
+                        let _ = notices::store_and_broadcast(&st, notice);
+                    }
+                    sample.recent_notices = st.db.recent_notices(10).unwrap_or_default();
+                    let mut value = json!(sample);
+                    value["services"] = json!(services);
+                    *st.monitor.last.lock().unwrap() = value.clone();
+                    value["snoozes"] = json!(snoozes);
+                    let _ = st.events.send(Event::ServerState(value));
+                }
+                Err(error) => tracing::warn!(error = error.1, "could not read active snoozes"),
+            }
         }
     })
 }
 
-pub async fn state_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    let v = state.monitor.last.lock().unwrap().clone();
-    Json(v)
+pub(crate) fn snapshot(state: &AppState) -> Result<serde_json::Value, ApiError> {
+    let mut value = state.monitor.last.lock().unwrap().clone();
+    value["snoozes"] = json!(alerts::active(state, now_ms())?);
+    Ok(value)
+}
+
+pub async fn state_handler(
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let _mutation = state.mutations.lock().unwrap();
+    Ok(Json(snapshot(&state)?))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+enum ServiceState {
+    Active,
+    Inactive,
+    Failed,
+    Unknown,
+}
+
+#[derive(serde::Serialize)]
+struct ServiceHealth {
+    name: String,
+    state: ServiceState,
+    checked_at: i64,
+}
+
+fn parse_service_state(stdout: &[u8]) -> ServiceState {
+    match String::from_utf8_lossy(stdout).trim() {
+        "active" => ServiceState::Active,
+        "inactive" => ServiceState::Inactive,
+        "failed" => ServiceState::Failed,
+        _ => ServiceState::Unknown,
+    }
+}
+
+async fn check_service(unit: &str) -> ServiceHealth {
+    let mut state = ServiceState::Unknown;
+    if crate::config::valid_unit_name(unit) {
+        let result = tokio::time::timeout(
+            Duration::from_secs(1),
+            tokio::process::Command::new("systemctl")
+                .args(["is-active", "--", unit])
+                .stdin(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await;
+        if let Ok(Ok(output)) = result {
+            state = parse_service_state(&output.stdout);
+        }
+    }
+    ServiceHealth {
+        name: unit.into(),
+        state,
+        checked_at: now_ms(),
+    }
+}
+
+fn service_transitions(previous: &[ServiceHealth], current: &[ServiceHealth]) -> Vec<Notice> {
+    current
+        .iter()
+        .filter_map(|service| {
+            let (level, status) = match service.state {
+                ServiceState::Failed => ("alert", "failed"),
+                ServiceState::Inactive => ("warn", "inactive"),
+                _ => return None,
+            };
+            previous
+                .iter()
+                .any(|old| old.name == service.name && old.state != service.state)
+                .then(|| {
+                    Notice::new(
+                        level,
+                        format!("{} is {status}", service.name),
+                        format!("Systemd reports that {} is {status}.", service.name),
+                        Some(format!("systemd:{}", service.name)),
+                    )
+                })
+        })
+        .collect()
 }
 
 pub struct Sampler {
@@ -587,7 +699,7 @@ pub fn push_record_notices(state: &Arc<AppState>, accepted: &[SeqRecord]) {
                         ),
                         Some("ai-plan-near-limit".into()),
                     );
-                    let _ = crate::notices::store_and_broadcast(state, n);
+                    publish_usage_notice(state, n);
                 }
             }
             "usage_day" => {
@@ -614,11 +726,23 @@ pub fn push_record_notices(state: &Arc<AppState>, accepted: &[SeqRecord]) {
                         ),
                         Some("active-hours-target".into()),
                     );
-                    let _ = crate::notices::store_and_broadcast(state, n);
+                    publish_usage_notice(state, n);
                 }
             }
             _ => {}
         }
+    }
+}
+
+// The caller holds the mutation lock shared with snooze changes.
+fn publish_usage_notice(state: &Arc<AppState>, notice: Notice) {
+    let now = now_ms();
+    match alerts::active(state, now) {
+        Ok(snoozes) if !alerts::is_snoozed(&snoozes, notice.rule.as_deref().unwrap_or(""), now) => {
+            let _ = notices::store_and_broadcast(state, notice);
+        }
+        Ok(_) => {}
+        Err(error) => tracing::warn!(error = error.1, "could not read active snoozes"),
     }
 }
 
@@ -631,4 +755,35 @@ pub fn route_for_tests(_state: Arc<AppState>) -> axum::Router {
 #[allow(dead_code)]
 pub fn _unused_header() -> header::HeaderName {
     header::AUTHORIZATION
+}
+
+#[cfg(test)]
+mod service_tests {
+    use super::*;
+
+    #[test]
+    fn service_notices_follow_unhealthy_transitions() {
+        let services = |state| {
+            [ServiceHealth {
+                name: "caddy.service".into(),
+                state,
+                checked_at: 123,
+            }]
+        };
+        let active = services(parse_service_state(b"active\n"));
+        let failed = services(parse_service_state(b"failed\n"));
+        let inactive = services(parse_service_state(b"inactive\n"));
+        assert_eq!(parse_service_state(b"activating\n"), ServiceState::Unknown);
+        assert!(service_transitions(&[], &failed).is_empty());
+        assert!(service_transitions(&failed, &failed).is_empty());
+        assert!(service_transitions(&failed, &active).is_empty());
+        let alerts = service_transitions(&active, &failed);
+        assert_eq!(alerts[0].rule.as_deref(), Some("systemd:caddy.service"));
+        assert_eq!(alerts[0].level, "alert");
+        assert_eq!(service_transitions(&failed, &inactive)[0].level, "warn");
+        assert_eq!(
+            json!(active),
+            json!([{"name": "caddy.service", "state": "active", "checked_at": 123}])
+        );
+    }
 }

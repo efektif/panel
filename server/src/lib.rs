@@ -1,6 +1,6 @@
 use axum::extract::DefaultBodyLimit;
 use axum::middleware;
-use axum::routing::{get, post, put};
+use axum::routing::{delete, get, post, put};
 use axum::Router;
 use serde_json::{json, Value};
 use std::net::SocketAddr;
@@ -110,6 +110,11 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/usage/summary", get(usage::summary))
         .route("/api/notices", get(notices::list).post(notices::create))
         .route("/api/state", get(monitor::state_handler))
+        .route("/v1/state", get(monitor::state_handler))
+        .route("/v1/alerts/snooze", post(alerts::snooze))
+        .route("/v1/alerts/snooze/{rule}", delete(alerts::cancel))
+        .route("/v1/alerts/snoozes", get(alerts::list))
+        .route("/v1/capture", post(sync::capture))
         .route("/api/focus", get(focus::get).post(focus::command))
         .route(
             "/api/clipboard",

@@ -33,3 +33,8 @@ ai_percent_used = 85.0        # AI plan percent -> notice
 active_hours_target = 10.0    # hours/day -> notice
 debounce_secs = 300
 keep_notices = 50
+
+[monitor]
+# Opt in to read-only service health checks on the server (up to 20 units).
+systemd_units = []
+# systemd_units = ["caddy.service", "postgresql.service"]

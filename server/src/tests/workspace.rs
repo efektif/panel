@@ -502,6 +502,46 @@ async fn websocket_primes_workspace_and_streams_authoritative_updates() {
     let update: Value = serde_json::from_str(&update).unwrap();
     assert_eq!(update["type"], "focus.state");
     assert_eq!(update["state"]["dailyGoal"], 7);
+
+    let (_, snooze) = call(
+        state.clone(),
+        "POST",
+        "/v1/alerts/snooze",
+        Some("secret"),
+        Some(json!({"rule": "all", "durationSeconds": 1800})),
+    )
+    .await;
+    let update = tokio::time::timeout(std::time::Duration::from_secs(2), socket.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap()
+        .into_text()
+        .unwrap();
+    let update: Value = serde_json::from_str(&update).unwrap();
+    assert_eq!(update["type"], "server.state");
+    assert_eq!(update["state"]["snoozes"], json!([snooze]));
+    assert_eq!(update["state"]["services"], json!([]));
+
+    let (_, captured) = call(
+        state.clone(),
+        "POST",
+        "/v1/capture",
+        Some("secret"),
+        Some(json!({"id":"quick-note", "kind":"note", "title":"Check backup", "body":"Tomorrow"})),
+    )
+    .await;
+    let update = tokio::time::timeout(std::time::Duration::from_secs(2), socket.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap()
+        .into_text()
+        .unwrap();
+    let update: Value = serde_json::from_str(&update).unwrap();
+    assert_eq!(update["type"], "record.changed");
+    assert_eq!(update["seq"], captured["seq"]);
+    assert_eq!(update["record"], captured["record"]);
     state.shutdown.send_replace(true);
     let closed = tokio::time::timeout(std::time::Duration::from_secs(2), socket.next())
         .await

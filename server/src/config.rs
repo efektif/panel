@@ -15,6 +15,8 @@ pub struct Config {
     #[serde(default)]
     pub alerts: AlertConfig,
     #[serde(default)]
+    pub monitor: MonitorConfig,
+    #[serde(default)]
     pub releases_dir: Option<String>,
     #[serde(default)]
     pub nginx_access_log: Option<String>,
@@ -124,4 +126,75 @@ pub fn sha256_hex(input: &str) -> String {
 
 pub fn hash_token(token: &str) -> String {
     sha256_hex(token)
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct MonitorConfig {
+    #[serde(default, deserialize_with = "deserialize_units")]
+    pub systemd_units: Vec<String>,
+}
+
+pub(crate) fn valid_unit_name(name: &str) -> bool {
+    (1..=128).contains(&name.len())
+        && name != "."
+        && !name.contains("..")
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"@._:-".contains(&b))
+}
+
+fn deserialize_units<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<String>, D::Error> {
+    let units = Vec::<String>::deserialize(deserializer)?;
+    if units.len() > 20 || units.iter().any(|unit| !valid_unit_name(unit)) {
+        return Err(serde::de::Error::custom(
+            "monitor.systemd_units must contain at most 20 valid unit names",
+        ));
+    }
+    let mut seen = std::collections::HashSet::new();
+    if units.iter().any(|unit| !seen.insert(unit)) {
+        return Err(serde::de::Error::custom(
+            "monitor.systemd_units must contain unique unit names",
+        ));
+    }
+    Ok(units)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn systemd_units_are_opt_in_and_strictly_validated() {
+        let defaults: Config = toml::from_str("").unwrap();
+        assert!(defaults.monitor.systemd_units.is_empty());
+        for unit in ["caddy.service", "worker@a-b_c:1.service"] {
+            assert!(valid_unit_name(unit), "{unit}");
+        }
+        for unit in [
+            "",
+            ".",
+            "..",
+            "a..b",
+            "a;b",
+            "a|b",
+            "a b",
+            "a\nb",
+            "a/b",
+            "a*b",
+            "é.service",
+            &"a".repeat(129),
+        ] {
+            assert!(!valid_unit_name(unit), "{unit:?}");
+        }
+
+        let units = |n| (0..n).map(|i| format!("u{i}.service")).collect::<Vec<_>>();
+        let parse =
+            |names| toml::from_str::<Config>(&format!("[monitor]\nsystemd_units = {names:?}"));
+        assert!(parse(units(20)).is_ok());
+        assert!(parse(units(21)).is_err());
+        assert!(parse(vec!["a|b".to_owned()]).is_err());
+        assert!(parse(vec!["a.service".to_owned(); 2]).is_err());
+    }
 }

@@ -241,17 +241,17 @@ fn alerts_fire_once_per_debounce_window() {
         new_conn_per_sec: 0.0,
     };
     // calm sample: nothing fires
-    assert!(engine.evaluate(&s, &cfg).is_empty());
+    assert!(engine.evaluate(&s, &cfg, &[], s.ts).is_empty());
 
     // connection burst fires once, then debounced
     s.ts += 2_000;
     s.new_conn_per_sec = 500.0;
-    let fired = engine.evaluate(&s, &cfg);
+    let fired = engine.evaluate(&s, &cfg, &[], s.ts);
     assert_eq!(fired.len(), 1);
     assert_eq!(fired[0].rule.as_deref(), Some("conn-burst"));
     assert!(fired[0].body.contains("203.0.113.9"));
     s.ts += 2_000;
-    assert!(engine.evaluate(&s, &cfg).is_empty());
+    assert!(engine.evaluate(&s, &cfg, &[], s.ts).is_empty());
 
     // sustained CPU: needs 60s of window before firing
     let mut s2 = s.clone();
@@ -261,7 +261,7 @@ fn alerts_fire_once_per_debounce_window() {
     for _ in 0..35 {
         s2.ts += 2_000;
         if engine
-            .evaluate(&s2, &cfg)
+            .evaluate(&s2, &cfg, &[], s2.ts)
             .iter()
             .any(|n| n.rule.as_deref() == Some("high-cpu"))
         {
@@ -396,3 +396,5 @@ async fn ai_usage_and_active_hours_pushes_raise_notices() {
 }
 
 mod workspace;
+
+mod operators;

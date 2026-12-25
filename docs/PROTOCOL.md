@@ -10,6 +10,11 @@ Use `Authorization: Bearer <token>` on every route except `/healthz` and `/drop/
 | --- | --- | --- |
 | `GET /api/sync/pull?since=0` | Nonnegative cursor | `200 {cursor, records}` |
 | `POST /api/sync/push` | `{deviceId, records}` | `200 {seqs, rejected}` |
+| `GET /v1/state` | | `200` server state, also available at `GET /api/state` |
+| `POST /v1/alerts/snooze` | `{rule, durationSeconds}` | `200 {rule, until}` |
+| `DELETE /v1/alerts/snooze/{rule}` | URL-encoded rule | `204` |
+| `GET /v1/alerts/snoozes` | | `200 {snoozes}` |
+| `POST /v1/capture` | `{id, kind, title, body?, pinned?}` | `200 {seq, record}` |
 | `GET /api/focus` | | `200` focus state |
 | `POST /api/focus` | Focus command with `expectedRevision` | `200` updated focus state |
 | `GET /api/clipboard` | | `200 {records}`, pinned first, newest first within each group |
@@ -43,9 +48,22 @@ Connect to `/ws` with the bearer header. The server sends `hello`, `server.state
 | `prayer.state` | `state` | Replace the schedule. JSON `null` clears it. |
 | `media.state` | `state` | Replace now playing. JSON `null` clears it. |
 | `shelf.changed` | | Refresh `GET /api/shelf`. |
-| `server.state`, `notice`, `usage.summary` | Existing fields | Continue applying the existing monitor and usage contract. |
+| `server.state` | `state` | Replace the server snapshot, including the active snoozes and latest service checks. |
+| `notice`, `usage.summary` | Existing fields | Continue applying the existing notice and usage contract. |
 
 Store the cursor returned by a successful pull. The server can skip obsolete clipboard events and disconnect slow WebSocket consumers. On reconnect, refetch from the persisted cursor and reload the shelf. Clients with HTTP polling use the same routes and server-clock anchors. Incoming WebSocket messages and frames are limited to 4 KiB. Commands use HTTP.
+
+## Alert snoozes and service health
+
+Send `{"rule":"all","durationSeconds":1800}` to mute every generated alert for 30 minutes. Durations are whole seconds from 300 through 86,400. The server persists one deadline per rule in SQLite and a second POST for the same rule replaces that deadline. Unknown rules and out-of-range durations return `400`. Deleting a rule is idempotent. Deleting `all` cancels the global snooze while individual snoozes continue to apply.
+
+Rule IDs are `conn-burst`, `req-spike`, `ssh-fail-burst`, `high-cpu`, `disk-full`, `ai-plan-near-limit`, `active-hours-target` and `systemd:<configured-unit>`. For example, use `systemd:caddy.service` to mute Caddy health notices. During a snooze, matching generated notices are suppressed. Existing notices remain in history, and manually posted notices continue to arrive.
+
+`GET /v1/alerts/snoozes` returns entries sorted by rule, for example `{"snoozes":[{"rule":"all","until":1798230600000}]}`. The same array appears in the `server.state` event's `state` and in both HTTP state routes. Each snooze is active while the server clock is strictly before `until` (UTC Unix milliseconds). For “Alerts muted until HH:MM,” convert the global deadline to local time. For an individual rule covered by both snoozes, use the later deadline. Use the deadline itself to clear the indicator, even between snapshots. A snooze change broadcasts an updated snapshot immediately, and subsequent monitor samples omit elapsed entries.
+
+Enable service health checks with `[monitor]` and `systemd_units = ["caddy.service", "postgresql.service"]`. The default list is empty. The server accepts up to 20 unique unit names, each 1–128 ASCII characters from `[A-Za-z0-9@._:-]`, excluding `.` and names containing `..`. Invalid configuration fails to load. Every check directly invokes `systemctl is-active -- <unit>` with a one-second timeout. Checks run about every 15 seconds.
+
+HTTP and WebSocket snapshots include `services`, for example `[{"name":"caddy.service","state":"active","checked_at":1798228800000}]`. Before the first check, the array is empty. States are `active`, `inactive`, `failed` and `unknown`. A timeout, unavailable command or unrecognized status yields `unknown`. The first check establishes a baseline. A later transition to `failed` sends an `alert` and a transition to `inactive` sends a `warn`, subject to the applicable snoozes.
 
 ## Focus timer
 
@@ -65,11 +83,23 @@ Use the snapshot revision for every command. Apply a `409` snapshot before decid
 
 Create and update by pushing a full record. Read with pull and locally filter by `kind` and `deleted`. Delete by pushing the same ID and kind with a newer `updatedAt`, `deleted: true`, and `data: {}`. To preserve edits when clocks or sessions overlap, the winning version is the greater `(updatedAt, deviceId)`. After a rejected push, pull and reapply deliberate edits against the winning version. Use globally unique IDs and keep the kind stable for each ID.
 
-Tasks support `title`, `done`, `due` (timestamp or null), `priority` (`low`, `normal`, `high`), and `pinned`. Notes support `title`, `body` and `pinned`. Older payloads can omit these fields.
+Tasks support `title`, `body`, `done`, `due` (timestamp or null), `priority` (`low`, `normal`, `high`), and `pinned`. Notes support `title`, `body` and `pinned`. Older payloads can omit these fields.
 
 Use records of kind `clip` for clipboard creation, pinning and deletion. Active entries accept `text` of 1–8,000 Unicode characters, optional `source`, optional boolean `pinned`, and optional nullable `expiresAt`. Skip concealed clipboard types before sending. If a previously synced entry becomes sensitive, push its ID with `sensitive: true` or `redacted: true` and omit the text. The server replaces the entry with a text-free tombstone, including when a redaction carries an out-of-date client timestamp. Treat server clipboard tombstones as final and create a new ID for a new copy.
 
 The clipboard cap is 500 active entries on Free and 2,000 on Pro. Eviction removes the oldest unpinned entries first, then the oldest pinned entries if all slots are pinned. A pin survives default clearing and still obeys expiry. Keep the cursor and process tombstones to remove content from local caches.
+
+### Quick capture
+
+Send `{"id":"capture-1","kind":"task","title":"Check uptime","body":"Open the panel","pinned":true}`. Both kinds accept optional `body` and `pinned` fields. Use a nonblank title and an ID of 1–128 UTF-8 bytes. Generate the ID once on the client and reuse it for retries.
+
+A new capture creates a normal sync record with server-assigned `updatedAt` and `deviceId: "panel-server"`. Tasks start with `done: false`. The response contains the sync sequence and full record, for example:
+
+```json
+{"seq":42,"record":{"id":"capture-1","kind":"task","updatedAt":1798228800000,"deleted":false,"deviceId":"panel-server","data":{"title":"Check uptime","body":"Open the panel","pinned":true,"done":false}}}
+```
+
+Creation broadcasts `record.changed`. Reusing an existing ID with the same kind returns its current record and sequence, including any later edits or tombstone, without a new event. Reusing the ID with a different kind returns `409 {"error":"capture_kind_conflict"}`. Use normal sync push to edit a captured item.
 
 ## File Shelf and Phone Drop
 

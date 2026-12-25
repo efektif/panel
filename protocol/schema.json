@@ -7,6 +7,69 @@
     "recordId": { "type": "string", "minLength": 1, "maxLength": 128 },
     "deviceId": { "type": "string", "minLength": 1, "maxLength": 128 },
     "timestamp": { "type": "integer", "description": "Unix milliseconds (UTC)", "minimum": 0 },
+    "alertRule": {
+      "anyOf": [
+        { "enum": ["all", "conn-burst", "req-spike", "ssh-fail-burst", "high-cpu", "disk-full", "ai-plan-near-limit", "active-hours-target"] },
+        { "type": "string", "pattern": "^systemd:(?!\\.$)(?!.*\\.\\.)[A-Za-z0-9@._:-]{1,128}(?![\\s\\S])" }
+      ]
+    },
+    "snoozeRequest": {
+      "type": "object",
+      "required": ["rule", "durationSeconds"],
+      "additionalProperties": false,
+      "properties": {
+        "rule": { "$ref": "#/definitions/alertRule", "description": "A built-in rule, all, or a configured systemd unit prefixed with systemd:." },
+        "durationSeconds": { "type": "integer", "minimum": 300, "maximum": 86400 }
+      },
+      "examples": [{ "rule": "all", "durationSeconds": 1800 }]
+    },
+    "snooze": {
+      "type": "object",
+      "required": ["rule", "until"],
+      "properties": {
+        "rule": { "$ref": "#/definitions/alertRule" },
+        "until": { "$ref": "#/definitions/timestamp" }
+      },
+      "examples": [{ "rule": "all", "until": 1798230600000 }]
+    },
+    "snoozeList": {
+      "type": "object",
+      "required": ["snoozes"],
+      "properties": {
+        "snoozes": { "type": "array", "items": { "$ref": "#/definitions/snooze" } }
+      }
+    },
+    "serviceHealth": {
+      "type": "object",
+      "required": ["name", "state", "checked_at"],
+      "properties": {
+        "name": { "type": "string", "pattern": "^(?!\\.$)(?!.*\\.\\.)[A-Za-z0-9@._:-]{1,128}(?![\\s\\S])" },
+        "state": { "enum": ["active", "inactive", "failed", "unknown"] },
+        "checked_at": { "$ref": "#/definitions/timestamp" }
+      },
+      "examples": [{ "name": "caddy.service", "state": "active", "checked_at": 1798228800000 }]
+    },
+    "captureRequest": {
+      "type": "object",
+      "required": ["id", "kind", "title"],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "$ref": "#/definitions/recordId", "description": "1 to 128 UTF-8 bytes." },
+        "kind": { "enum": ["task", "note"] },
+        "title": { "type": "string", "pattern": "\\S", "description": "Must contain a non-whitespace character." },
+        "body": { "type": ["string", "null"] },
+        "pinned": { "type": ["boolean", "null"] }
+      },
+      "examples": [{ "id": "capture-1", "kind": "task", "title": "Check uptime", "pinned": true }]
+    },
+    "captureResponse": {
+      "type": "object",
+      "required": ["seq", "record"],
+      "properties": {
+        "seq": { "type": "integer", "minimum": 1 },
+        "record": { "$ref": "#/definitions/syncRecord" }
+      }
+    },
     "recordKind": {
       "enum": ["task", "note", "clip", "focus_session", "usage_day", "ai_usage", "setting", "shelf_item", "device", "notice_ack"]
     },
@@ -59,6 +122,7 @@
       "properties": {
         "title": { "type": "string" },
         "done": { "type": "boolean" },
+        "body": { "type": "string", "description": "Optional task description from quick capture." },
         "due": { "oneOf": [{ "$ref": "#/definitions/timestamp" }, { "type": "null" }] },
         "pinned": { "type": "boolean" },
         "priority": { "enum": ["low", "normal", "high"] }
@@ -174,6 +238,11 @@
       }
     },
     "syncPushResponse": { "$ref": "#/definitions/syncPushResponse" },
+    "snoozeRequest": { "$ref": "#/definitions/snoozeRequest" },
+    "snoozeResponse": { "$ref": "#/definitions/snooze" },
+    "snoozeListResponse": { "$ref": "#/definitions/snoozeList" },
+    "captureRequest": { "$ref": "#/definitions/captureRequest" },
+    "captureResponse": { "$ref": "#/definitions/captureResponse" },
     "workspace": { "$ref": "workspace.json" },
     "syncPullResponse": {
       "type": "object",

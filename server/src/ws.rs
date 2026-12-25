@@ -25,7 +25,7 @@ fn initial(
 ) -> Result<(Vec<Value>, tokio::sync::broadcast::Receiver<Event>), ApiError> {
     let _mutation = state.mutations.lock().unwrap();
     let cursor = state.db.cursor().map_err(ApiError::internal)?;
-    let snapshot = state.monitor.last.lock().unwrap().clone();
+    let snapshot = crate::monitor::snapshot(state)?;
     let events = vec![
         json!({ "type": "hello", "cursor": cursor }),
         Event::ServerState(snapshot).to_json(),
