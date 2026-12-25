@@ -7,9 +7,9 @@ cargo build -q
 PORT="${PANEL_SMOKE_PORT:-18999}"
 TOKEN="smoke-token"
 HASH=$(printf '%s' "$TOKEN" | shasum -a 256 | cut -d' ' -f1)
-CFG=$(mktemp -t panel-smoke)
-DB=$(mktemp -t panel-smoke).db
-RELDIR=$(mktemp -d -t panel-releases)
+CFG=$(mktemp -t panel-smoke.XXXXXX)
+DB=$(mktemp -t panel-smoke.XXXXXX).db
+RELDIR=$(mktemp -d -t panel-releases.XXXXXX)
 echo '{"version":"9.9.9","artifacts":[]}' > "$RELDIR/manifest.json"
 cat > "$CFG" <<TOML
 bind = "127.0.0.1:$PORT"
@@ -37,6 +37,11 @@ PUSH=$(curl -sf "${AUTH[@]}" -H 'Content-Type: application/json' --data @"$ROOT/
 echo "$PUSH" | grep -q '"seqs"' || fail "push"
 PULL=$(curl -sf "${AUTH[@]}" "$BASE/api/sync/pull?since=0")
 echo "$PULL" | grep -q 'task-1' || fail "pull record"
+# The first monitor sample takes a couple of seconds.
+for _ in $(seq 1 40); do
+  curl -sf "${AUTH[@]}" "$BASE/api/state" | grep -q '"hostname"' && break
+  sleep 0.25
+done
 curl -sf "${AUTH[@]}" "$BASE/api/state" | grep -q '"hostname"' || fail "state"
 curl -sf "${AUTH[@]}" "$BASE/api/usage/summary?days=7" | grep -q '"activeHours"' || fail "usage summary"
 curl -sf "${AUTH[@]}" -H 'Content-Type: application/json' -d '{"level":"warn","title":"smoke","body":"blast"}' "$BASE/api/notices" | grep -q '"title":"smoke"' || fail "notice push"
