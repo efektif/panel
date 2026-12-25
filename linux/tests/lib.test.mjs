@@ -45,6 +45,7 @@ test("synced lyrics", () => {
 
 test("city search", () => {
     assert.equal(C.search("jak", "UTC")[0].city, "Jakarta")
+    assert.equal(C.search("ban", "UTC")[0].city, "Bandung")
     assert.equal(C.search("-6.2, 106.8", "Asia/Jakarta")[0].longitude, 106.8)
     assert.equal(C.search("99, 0", "UTC").length, 0)
     for (const c of C.ALL) assert.doesNotThrow(() => new Intl.DateTimeFormat("en", { timeZone: c.timezone }), c.city)

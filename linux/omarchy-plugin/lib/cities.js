@@ -46,6 +46,7 @@ function search(query, zone) {
         return [{ city: latitude + ", " + longitude, latitude: latitude, longitude: longitude, timezone: zone }]
     }
     return ALL.filter(c => c.city.toLowerCase().indexOf(q) !== -1)
-        .sort((a, b) => a.city.toLowerCase().indexOf(q) - b.city.toLowerCase().indexOf(q))
+        // Qt's sort does not keep equal items in order, so the list order breaks ties.
+        .sort((a, b) => a.city.toLowerCase().indexOf(q) - b.city.toLowerCase().indexOf(q) || ALL.indexOf(a) - ALL.indexOf(b))
         .slice(0, 4)
 }
