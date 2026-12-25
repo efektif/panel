@@ -2,12 +2,22 @@ import QtQuick
 import QtQuick.Layouts
 import qs.Commons as Commons
 import "../components"
+import "../lib/alerts.js" as Alerts
 import "../lib/format.js" as Format
 import ".."
 
 Page {
     id: page
-    hint: "s start or pause focus"
+    hint: bar.field.activeFocus ? bar.hint : "c add task or note · s focus"
+
+    function open(what) { if (what === "capture") { startsIn = bar.field; bar.field.forceActiveFocus() } }
+    function back() {
+        if (!bar.busy) return false
+        bar.clear()
+        startsIn = null
+        page.panel.grabKeys()
+        return true
+    }
 
     function key(text) {
         if (text !== "s") return false
@@ -16,7 +26,10 @@ Page {
     }
 
     readonly property var next: Store.nextPrayer
-    readonly property var open: Store.tasks.filter(t => !t.data.done)
+    readonly property var openTasks: Store.tasks.filter(t => !t.data.done)
+    // The page does not scroll, so alerts and music take their rows from the tasks.
+    readonly property int room: Math.max(1, 4 - alerts.length - (Store.trackTitle ? 1 : 0))
+    readonly property bool serviceMuted: Store.services.every(s => !s.down || Alerts.isMuted(Store.snoozes, "systemd:" + s.unit, Store.minute))
     readonly property var alerts: Store.unseen.filter(n => n.level !== "info").slice(0, 2)
 
     ColumnLayout {
@@ -74,6 +87,12 @@ Page {
         }
 
         Rule { Layout.fillWidth: true }
+
+        CaptureBar {
+            id: bar
+            Layout.fillWidth: true
+            onChosen: value => kind = value
+        }
 
         // What needs attention
         Repeater {
@@ -146,7 +165,7 @@ Page {
 
         // Tasks
         Repeater {
-            model: page.open.slice(0, page.alerts.length > 0 ? 3 : 5)
+            model: page.openTasks.slice(0, page.room)
             delegate: ListRow {
                 id: taskRow
                 required property var modelData
@@ -159,13 +178,14 @@ Page {
                     spacing: Theme.sp(8)
                     Label { text: "\u{f0766}"; font.pixelSize: Theme.font.icon }
                     Label { text: Format.oneLine(taskRow.modelData.data.title) || "Untitled"; Layout.fillWidth: true }
+                    Queued { record: taskRow.modelData }
                     Label { visible: taskRow.modelData.data.priority === "high"; text: "High"; font.bold: true }
                     Label { visible: !!taskRow.modelData.data.pinned; text: "\u{f0403}"; dim: true }
                 }
             }
         }
         Action {
-            text: page.open.length === 0 ? "Add a task" : page.open.length > 5 ? "Show all " + page.open.length + " tasks" : "Open tasks"
+            text: page.openTasks.length > page.room ? "Show all " + page.openTasks.length + " tasks" : "Tasks and notes"
             onClicked: page.panel.go("tasks")
         }
 
@@ -181,8 +201,16 @@ Page {
                 anchors.fill: parent
                 spacing: Theme.sp(12)
                 Label { text: Store.serverState.hostname || ""; Layout.fillWidth: true }
+                Label { visible: !Store.online; dim: true; text: Store.link === "offline" ? "Offline" : "Not connected" }
+                Label {
+                    readonly property string down: Store.online ? Alerts.downLabel(Store.services) : ""
+                    visible: down !== ""
+                    text: down
+                    font.bold: true
+                    color: page.serviceMuted ? Theme.fg : Theme.alert
+                }
                 Repeater {
-                    model: [["CPU", "cpuPercent"], ["Mem", "memPercent"], ["Disk", "diskPercent"]]
+                    model: !Store.online ? [] : [["CPU", "cpuPercent"], ["Mem", "memPercent"], ["Disk", "diskPercent"]]
                     delegate: Label {
                         required property var modelData
                         readonly property real amount: Number(Store.serverState[modelData[1]]) || 0

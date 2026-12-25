@@ -1,19 +1,41 @@
 import QtQuick
 import QtQuick.Layouts
+import Quickshell
 import "../components"
+import "../lib/alerts.js" as Alerts
 import "../lib/format.js" as Format
 import ".."
 
 Page {
     id: page
     property string section: "server"
-    hint: "t switch view"
+    property string muting: "" // the rule whose mute choices are open
+    readonly property bool mutedAll: Store.snoozes.some(s => s.rule === "all")
+    readonly property var offers: Store.canMute ? Alerts.muteOffers(Store.notices.slice(0, 5), Store.snoozes, Store.minute) : ({})
+    hint: section === "server" && Store.canMute ? (mutedAll ? "m unmute alerts · t switch view" : "m mute alerts · t switch view") : "t switch view"
 
     function open(what) { if (what) section = what }
     function key(text) {
+        if (text === "m" && section === "server" && Store.canMute) {
+            if (mutedAll) Store.unmute("all")
+            else muting = "all"
+            return true
+        }
         if (text !== "t") return false
+        muting = ""
         section = section === "server" ? "machine" : section === "machine" ? "usage" : "server"
         return true
+    }
+    function back() {
+        if (!muting) return false
+        endMuting()
+        return true
+    }
+    function endMuting() { muting = ""; page.panel.grabKeys() }
+    function reveal(item) {
+        const y = item.mapToItem(scroll.contentItem, 0, 0).y
+        const most = Math.max(0, scroll.contentHeight - scroll.height)
+        if (y < scroll.contentY || y + item.height > scroll.contentY + scroll.height) scroll.contentY = Math.min(most, Math.max(0, y - Theme.sp(40)))
     }
     function step(dy) {
         scroll.contentY = Math.max(0, Math.min(Math.max(0, scroll.contentHeight - scroll.height), scroll.contentY + dy * Theme.sp(48)))
@@ -36,14 +58,14 @@ Page {
             Segments {
                 value: page.section
                 options: [{ value: "server", label: "Server" }, { value: "machine", label: "This machine" }, { value: "usage", label: "Usage" }]
-                onChanged: value => { page.section = value; scroll.contentY = 0 }
+                onChanged: value => { page.section = value; page.muting = ""; scroll.contentY = 0 }
             }
             Label {
                 Layout.fillWidth: true
                 dim: true
                 horizontalAlignment: Text.AlignRight
                 visible: page.section === "server" && page.known
-                text: Store.online ? page.s.hostname : "As of " + Qt.formatTime(new Date(Store.serverStateAt), "HH:mm")
+                text: Store.online ? page.s.hostname : "Offline. Last seen " + Qt.formatTime(new Date(Store.serverStateAt), "HH:mm")
             }
         }
 
@@ -72,7 +94,7 @@ Page {
 
             ColumnLayout {
                 visible: page.known
-                opacity: Store.online ? 1 : 0.6
+                opacity: Store.online ? 1 : 0.85
                 Layout.fillWidth: true
                 spacing: Theme.sp(10)
                 Meter { Layout.fillWidth: true; label: "CPU"; value: page.n("cpuPercent"); detail: "load " + page.n("load1").toFixed(2) }
@@ -95,14 +117,59 @@ Page {
                 }
             }
 
-            Heading { Layout.topMargin: Theme.sp(4); text: "Alerts" }
+            Heading { Layout.topMargin: Theme.sp(4); visible: Store.services.length > 0; text: "Services" }
+            Label { visible: Store.services.length > 0 && !Store.online; dim: true; text: "The server is offline, so its services cannot be checked." }
+            Repeater {
+                model: Store.online ? Store.services : []
+                delegate: RowLayout {
+                    id: service
+                    required property var modelData
+                    readonly property bool muted: Alerts.isMuted(Store.snoozes, "systemd:" + modelData.unit, Store.minute)
+                    Layout.fillWidth: true
+                    spacing: Theme.sp(8)
+                    Label { Layout.fillWidth: true; text: service.modelData.name }
+                    Label { visible: text !== ""; dim: true; font.pixelSize: Theme.font.bodySmall; text: service.modelData.detail }
+                    Label {
+                        text: service.modelData.word
+                        dim: !service.modelData.down
+                        font.bold: service.modelData.down
+                        color: !service.modelData.down ? Theme.dim : service.muted ? Theme.fg : Theme.alert
+                    }
+                }
+            }
+
+            RowLayout {
+                Layout.fillWidth: true
+                Layout.topMargin: Theme.sp(4)
+                Heading { Layout.fillWidth: true; text: "Alerts" }
+                Action { visible: Store.canMute && !page.mutedAll && page.muting !== "all"; text: "Mute all"; onClicked: page.muting = "all" }
+            }
+            MuteChoice {
+                visible: page.muting === "all"
+                onVisibleChanged: if (visible) Qt.callLater(page.reveal, this)
+                onClosed: page.endMuting()
+            }
+            Repeater {
+                model: Store.snoozes
+                delegate: RowLayout {
+                    id: mute
+                    required property var modelData
+                    Layout.fillWidth: true
+                    Label {
+                        Layout.fillWidth: true
+                        text: Alerts.ruleLabel(mute.modelData.rule) + " muted until " + Qt.formatTime(new Date(mute.modelData.until), "HH:mm")
+                    }
+                    Action { visible: Store.online; text: "Unmute"; name: "Unmute " + Alerts.ruleLabel(mute.modelData.rule); onClicked: Store.unmute(mute.modelData.rule) }
+                }
+            }
             Label { visible: Store.notices.length === 0; dim: true; text: Store.online ? "No alerts." : "Alerts load once the server is reachable." }
             Repeater {
-                model: Store.notices.slice(0, 5)
+                model: ScriptModel { values: Store.notices.slice(0, 5); objectProp: "id" }
                 delegate: ColumnLayout {
                     id: notice
                     required property var modelData
-                    readonly property bool raised: modelData.level !== "info"
+                    readonly property bool raised: modelData.level !== "info" && !Alerts.isMuted(Store.snoozes, modelData.rule, Store.minute)
+                    readonly property bool offered: page.offers[modelData.rule] === modelData.id
                     Layout.fillWidth: true
                     spacing: 0
                     RowLayout {
@@ -111,8 +178,21 @@ Page {
                         Label { visible: notice.raised; text: "\u{f05d6}"; color: notice.modelData.level === "alert" ? Theme.alert : Theme.warn; font.pixelSize: Theme.font.icon }
                         Label { Layout.fillWidth: true; text: notice.modelData.title; font.bold: notice.raised }
                         Label { dim: true; font.pixelSize: Theme.font.bodySmall; text: Format.ago(notice.modelData.createdAt, Store.minute) }
+                        Action {
+                            visible: notice.offered && page.muting !== notice.modelData.rule
+                            text: "Mute"
+                            name: "Mute " + Alerts.ruleLabel(notice.modelData.rule)
+                            onClicked: page.muting = notice.modelData.rule
+                        }
                     }
                     Label { Layout.fillWidth: true; visible: text !== ""; dim: true; text: notice.modelData.body; wrapMode: Text.Wrap; maximumLineCount: 3 }
+                    MuteChoice {
+                        Layout.topMargin: Theme.sp(4)
+                        visible: notice.offered && page.muting === notice.modelData.rule
+                        rule: notice.modelData.rule || ""
+                        onVisibleChanged: if (visible) Qt.callLater(page.reveal, this)
+                        onClosed: page.endMuting()
+                    }
                 }
             }
 

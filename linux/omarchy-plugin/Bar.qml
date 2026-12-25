@@ -25,6 +25,11 @@ BarWidget {
         popupOpen = true
     }
 
+    function capture() {
+        popup.capture()
+        popupOpen = true
+    }
+
     readonly property real prayerLeft: Store.nextPrayer ? Store.nextPrayer.at - Store.minute : Infinity
     readonly property string live: Store.focusActive ? "focus"
         : Store.alerting || Store.warning ? "alert"
@@ -97,11 +102,12 @@ BarWidget {
         }
     }
 
-    // omarchy-shell morizkay.panel toggle | show <page> | focus | sync
+    // omarchy-shell morizkay.panel toggle | show <page> | capture | focus | sync
     ShellIpc {
         target: "morizkay.panel"
         function toggle(): void { root.togglePanel() }
         function show(page: string): void { root.show(page) }
+        function capture(): void { root.capture() }
         function hide(): void { root.close() }
         function focus(): void { Store.toggleFocus() }
         function sync(): void { Store.retryNow() }

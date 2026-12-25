@@ -10,8 +10,10 @@ Page {
     property string section: "tasks"
     property var editing: null // the open note
     readonly property var list: section === "tasks" ? taskList : noteList
-    hint: editing ? "esc save and go back" : section === "tasks" ? "n new · enter done · p pin · x delete" : "n new · enter open · p pin · x delete"
+    hint: editing ? "esc save and go back" : bar.field.activeFocus ? bar.hint : section === "tasks" ? "n new · enter done · p pin · x delete" : "n new · c quick note · enter open · x delete"
 
+    function open(what) { if (what === "capture") startCapture() }
+    function startCapture() { if (editing) closeNote(); startsIn = bar.field; bar.field.forceActiveFocus() }
     function step(dy) { if (editing) return false; list.step(dy); return true }
     function activate() {
         if (editing || !list.selected) return false
@@ -26,28 +28,21 @@ Page {
     }
     function key(text) {
         if (editing) return false
-        if (text === "n") { if (section === "tasks") entry.forceActiveFocus(); else newNote() }
+        if (text === "n") { if (section === "tasks") startCapture(); else newNote() }
         else if (text === "p" && list.selected) pin(list.selected)
         else if (text === "t") section = section === "tasks" ? "notes" : "tasks"
         else return false
         return true
     }
     function back() {
-        if (!editing) return false
-        closeNote()
+        if (editing) closeNote()
+        else if (bar.busy) { bar.clear(); startsIn = null; page.panel.grabKeys() }
+        else return false
         return true
     }
 
     function toggle(task) { Store.patchRecord(task, { done: !task.data.done }) }
     function pin(rec) { Store.patchRecord(rec, { pinned: !rec.data.pinned }) }
-    function addTask() {
-        let title = entry.text.trim()
-        if (!title) return
-        const high = title.endsWith("!")
-        if (high) title = title.slice(0, -1).trim() || title
-        Store.saveRecord("task", null, { title: title, done: false, due: null, priority: high ? "high" : "normal", pinned: false })
-        entry.text = ""
-    }
 
     function newNote() { openNote({ id: "", kind: "note", data: { title: "", body: "", pinned: false } }) }
     function openNote(note) {
@@ -92,18 +87,14 @@ Page {
             Action { visible: page.section === "notes"; text: "New note"; onClicked: page.newNote() }
         }
 
-        RowLayout {
+        // The switch above already says whether this adds a task or a note.
+        CaptureBar {
+            id: bar
             Layout.fillWidth: true
-            visible: page.section === "tasks"
-            spacing: Theme.sp(6)
-            Field {
-                id: entry
-                Layout.fillWidth: true
-                placeholderText: "Add a task, end with ! for high priority"
-                maximumLength: 500
-                onAccepted: page.addTask()
-            }
-            Action { text: "Add task"; enabled: entry.text.trim() !== ""; onClicked: page.addTask() }
+            choosable: false
+            kind: page.section === "tasks" ? "task" : "note"
+            placeholder: kind === "task" ? "Add a task, end with ! for high priority" : "Add a quick note"
+            onChosen: kind => page.section = kind === "task" ? "tasks" : "notes"
         }
 
         Rows {
@@ -132,6 +123,7 @@ Page {
                         dim: taskRow.done
                         font.strikeout: taskRow.done
                     }
+                    Queued { record: taskRow.modelData }
                     Label {
                         visible: !!taskRow.modelData.data.due && !taskRow.done
                         readonly property bool late: (taskRow.modelData.data.due || 0) < Store.minute
@@ -171,6 +163,7 @@ Page {
                         Label { Layout.fillWidth: true; text: Format.oneLine(noteRow.modelData.data.title) || noteRow.firstLine || "Untitled"; font.bold: true }
                         Label { Layout.fillWidth: true; visible: !!noteRow.modelData.data.title && text !== ""; dim: true; text: noteRow.firstLine; font.pixelSize: Theme.font.bodySmall }
                     }
+                    Queued { record: noteRow.modelData }
                     Label { dim: true; text: Format.ago(noteRow.modelData.updatedAt, Store.minute); font.pixelSize: Theme.font.bodySmall }
                     Action { iconText: noteRow.modelData.data.pinned ? "\u{f0403}" : "\u{f0931}"; tooltipText: noteRow.modelData.data.pinned ? "Unpin note" : "Pin note"; onClicked: page.pin(noteRow.modelData) }
                     Action { iconText: "\u{f09e7}"; tooltipText: "Delete note"; onClicked: Store.removeRecord(noteRow.modelData, "Note") }

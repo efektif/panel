@@ -3,6 +3,8 @@ import QtQuick
 import Quickshell
 import Quickshell.Io
 import Quickshell.Services.Mpris
+import "lib/alerts.js" as Alerts
+import "lib/capture.js" as Capture
 import "lib/format.js" as Format
 import "lib/lrc.js" as Lrc
 
@@ -58,7 +60,12 @@ Singleton {
     property real serverStateAt: 0
     property var notices: []
     property var seenNotices: ({})
-    readonly property var unseen: notices.filter(n => !seenNotices[n.id])
+    readonly property var snoozes: Alerts.active(serverState.snoozes, minute)
+    // Muted alerts stay in the list but never call for attention.
+    readonly property var unseen: notices.filter(n => !seenNotices[n.id] && !Alerts.isMuted(snoozes, n.rule, minute))
+    // An older server sends neither list, and is not offered what it cannot do.
+    readonly property bool canMute: online && !!serverState.snoozes
+    readonly property var services: Alerts.services(serverState.services)
     readonly property bool alerting: unseen.some(n => n.level === "alert")
     readonly property bool warning: unseen.some(n => n.level === "warn")
     property var summary: ({})
@@ -294,9 +301,7 @@ Singleton {
         if (link !== "online") { fetchFocus(); return }
         const every = n => beat % n === 0
         if (panelOpen || focusActive || every(3)) fetchFocus()
-        if (panelOpen || every(5)) request("GET", "/api/state", null, (ok, status, data) => {
-            if (ok && data) { serverState = data; serverStateAt = nowMs() }
-        })
+        if (panelOpen || every(5)) fetchState()
         if (panelOpen || every(3)) syncNow()
         if (panelOpen || every(5)) fetchFiles()
         if (every(5)) {
@@ -310,6 +315,35 @@ Singleton {
             request("GET", "/api/checkout", null, (ok, status, data) => { if (ok && data) checkout = data.options || [] })
         }
         beat++
+    }
+
+    // ----------------------------------------------------- readings and mutes
+
+    property int muteChanges: 0
+    function fetchState() {
+        const before = muteChanges
+        request("GET", "/api/state", null, (ok, status, data) => {
+            // A reading asked for before a mute changed would undo it on screen.
+            if (ok && data && before === muteChanges) { serverState = data; serverStateAt = nowMs() }
+        })
+    }
+
+    function mute(rule, seconds) {
+        request("POST", "/v1/alerts/snooze", { rule: rule, durationSeconds: seconds }, (ok, status, data) => {
+            if (ok && data) setSnooze(rule, data.until)
+            else say("Could not mute alerts. Try again.")
+        })
+    }
+    function unmute(rule) {
+        request("DELETE", "/v1/alerts/snooze/" + encodeURIComponent(rule), null, ok => {
+            if (ok) setSnooze(rule, 0)
+            else say("Could not unmute alerts. Try again.")
+        })
+    }
+    function setSnooze(rule, until) {
+        muteChanges++
+        const rest = (serverState.snoozes || []).filter(s => s.rule !== rule)
+        serverState = Object.assign({}, serverState, { snoozes: until ? rest.concat([{ rule: rule, until: until }]) : rest })
     }
 
     // ------------------------------------------------------------ record sync
@@ -337,7 +371,9 @@ Singleton {
     }
 
     function put(rec) {
-        records[rec.id] = Object.assign({ _dirty: true }, rec)
+        const old = records[rec.id]
+        // An edited capture is still one the server may not have. A deleted one is not wanted there.
+        records[rec.id] = Object.assign({ _dirty: true }, old && old._capture && !rec.deleted ? { _capture: old._capture } : {}, rec)
         dirty[rec.id] = true
         rev++
         saveCache()
@@ -345,10 +381,12 @@ Singleton {
         return rec
     }
 
+    function newId(kind) { return kind + "-" + nowMs().toString(36) + Math.random().toString(36).slice(2, 10) }
+
     function saveRecord(kind, id, data) {
         const old = id ? records[id] : null
         return put({
-            id: id || (kind + "-" + nowMs().toString(36) + Math.random().toString(36).slice(2, 10)),
+            id: id || newId(kind),
             kind: kind, updatedAt: Math.max(nowMs(), old ? old.updatedAt + 1 : 0),
             deleted: false, deviceId: deviceId, data: data
         })
@@ -357,6 +395,37 @@ Singleton {
     function deleteRecord(kind, id) {
         const old = records[id]
         put({ id: id, kind: kind, updatedAt: Math.max(nowMs(), old ? old.updatedAt + 1 : 0), deleted: true, deviceId: deviceId, data: {} })
+    }
+
+    readonly property string keptHere: "Saved on this device"
+
+    // Kept here at once, whatever the connection. False when there was nothing to save.
+    function capture(kind, text) {
+        const data = Capture.parse(kind, text), now = nowMs()
+        if (!data) return false
+        put({ id: newId(kind), kind: kind, updatedAt: now, deleted: false, deviceId: deviceId, data: data, _capture: now })
+        say(keptHere)
+        return true
+    }
+
+    // Asking again with the same ID returns the item instead of adding a second one.
+    function sendCapture(rec) {
+        const capturedAt = rec._capture
+        pushInFlight = true
+        request("POST", "/v1/capture", Capture.request(rec), (ok, status, data) => {
+            pushInFlight = false
+            if (status === 0 || status === 401 || (ok && !(data && data.record))) return // still queued
+            if (ok) {
+                const next = Capture.settle(records[rec.id], capturedAt, data.record, deviceId)
+                records[rec.id] = Object.assign({}, next.record, { _dirty: next.dirty })
+                if (next.dirty) dirty[rec.id] = true
+                else delete dirty[rec.id]
+                if (flash === keptHere) say(rec.kind === "task" ? "Task added." : "Note added.")
+            } else if (records[rec.id]) delete records[rec.id]._capture // the ordinary sync takes it, under the same ID
+            rev++
+            saveCache()
+            syncNow()
+        })
     }
 
     // Deleting a task or note takes one press, so it can be taken back.
@@ -382,6 +451,7 @@ Singleton {
         const outgoing = []
         for (const id in dirty) {
             const r = records[id]
+            if (r && r._capture) { sendCapture(r); return }
             if (r) outgoing.push({ id: r.id, kind: r.kind, updatedAt: r.updatedAt, deleted: !!r.deleted, deviceId: r.deviceId, data: r.data })
         }
         if (outgoing.length === 0) { pull(); return }
@@ -419,7 +489,7 @@ Singleton {
     }
 
     function markNoticesSeen() {
-        if (unseen.length === 0) return
+        if (!notices.some(n => !seenNotices[n.id])) return
         const seen = {}
         for (const n of notices) seen[n.id] = true
         seenNotices = seen

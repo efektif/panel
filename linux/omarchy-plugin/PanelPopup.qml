@@ -21,21 +21,24 @@ KeyboardPanel {
     // One size for every page: switching never moves the card.
     contentWidth: root.fittedContentWidth(Commons.Style.space(460))
     contentHeight: root.fittedContentHeight(Commons.Style.space(500))
-    focusTarget: loadedContent ? loadedContent.keys : null
+    focusTarget: loadedContent ? loadedContent.wanted : null
     // The file chooser is a window of its own; step aside while it is up.
     yielding: Store.picking
 
     function go(id, what) {
         section = what || ""
-        page = id
-        if (loadedContent) loadedContent.show()
+        if (page !== id) page = id // the new page shows itself once loaded
+        else if (loadedContent) loadedContent.show()
     }
+    // Straight to typing a task or note, from anywhere.
+    function capture() { go(page === "tasks" ? "tasks" : "today", "capture") }
     function grabKeys() { if (loadedContent) loadedContent.keys.forceActiveFocus() }
 
     onOpenChanged: {
         Store.openPanels += open ? 1 : -1
-        if (open) Store.tick()
-        else Store.markNoticesSeen()
+        if (open) { Store.tick(); return }
+        Store.markNoticesSeen()
+        if (loadedContent && loadedContent.current) loadedContent.current.startsIn = null
     }
     Component.onDestruction: if (open) Store.openPanels--
 
@@ -44,11 +47,13 @@ KeyboardPanel {
             id: body
             property alias keys: catcher
             readonly property var current: loader.item
+            readonly property Item wanted: current && current.startsIn ? current.startsIn : catcher
 
             function show() {
-                if (current && typeof current.open === "function" && root.section) current.open(root.section)
+                const what = root.section
                 root.section = ""
                 catcher.forceActiveFocus()
+                if (what && current && typeof current.open === "function") current.open(what)
             }
 
             PanelKeyCatcher {
@@ -75,6 +80,7 @@ KeyboardPanel {
                     if (body.current && body.current.key(text)) return
                     const n = Number(text)
                     if (n >= 1 && n <= root.pages.length) root.go(root.pages[n - 1].id)
+                    else if (text === "c") root.capture()
                     else if (text === "u") Store.undoRemove()
                     else if (text === "r") Store.retryNow()
                 }

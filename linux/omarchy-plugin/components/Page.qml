@@ -5,6 +5,7 @@ import QtQuick
 Item {
     property var panel: null
     property string hint: ""
+    property Item startsIn: null // the field that opens with the keyboard, if any
     function step(dy) { return false }
     function activate() { return false }
     function remove() { return false }
