@@ -1,524 +1,922 @@
+pragma Singleton
 import QtQuick
+import Quickshell
 import Quickshell.Io
+import Quickshell.Services.Mpris
+import "lib/format.js" as Format
+import "lib/lrc.js" as Lrc
 
-// State + polling sync for the panel. One instance lives in Bar.qml and is shared
-// with the popup. Server is reached over Tailscale (plain HTTP or tailscale serve HTTPS).
-Item {
+// Everything the panel knows: synced records, the shared workspace state and
+// this machine's own readings. A bar exists per monitor, so this is a singleton:
+// one poller, one clipboard watcher and one cache writer however many bars show it.
+Singleton {
     id: store
-    visible: false
 
-    // ---- config ----
+    readonly property string home: Quickshell.env("HOME")
+
+    // ---- connection ----
+    property var config: ({})
     property string serverUrl: ""
     property string token: ""
     property string deviceId: ""
-    readonly property string deviceName: "omarchy"
+    // setup | connecting | online | offline | unauthorized
+    property string link: "connecting"
+    readonly property bool online: link === "online"
+    property real lastSyncAt: 0
+    property string flash: ""
+    property bool ready: false
 
-    // ---- synced state ----
+    // Set by the bar widget; an open panel polls faster than a closed one.
+    property int openPanels: 0
+    readonly property bool panelOpen: openPanels > 0
+
+    // ---- preferences kept on this machine ----
+    readonly property string barStyle: ["classic", "glass", "pill", "minimal"].indexOf(config.style) !== -1 ? config.style : "classic"
+    readonly property bool captureClips: config.captureClips !== false
+    readonly property bool shareMedia: config.shareMedia !== false
+    readonly property bool onlineLyrics: config.onlineLyrics === true
+
+    // ---- records ----
     property int cursor: 0
     property var records: ({})        // id -> record
     property var dirty: ({})          // id -> true
+    property int rev: 0               // bumped after records change in place
+    property bool pushInFlight: false
+    readonly property var tasks: recordsOf("task", rev).sort((a, b) =>
+        (!!a.data.done - !!b.data.done) || (!!b.data.pinned - !!a.data.pinned)
+        || (rank(b) - rank(a)) || (b.updatedAt - a.updatedAt))
+    readonly property int openTasks: tasks.filter(t => !t.data.done).length
+    readonly property var notes: recordsOf("note", rev).sort(byPin)
+    readonly property var clips: recordsOf("clip", rev)
+        .filter(c => !c.data.expiresAt || c.data.expiresAt > nowMs()).sort(byPin)
+
+    function byPin(a, b) { return (!!b.data.pinned - !!a.data.pinned) || (b.updatedAt - a.updatedAt) }
+    function rank(t) { return t.data.priority === "high" ? 2 : t.data.priority === "low" ? 0 : 1 }
+
+    // ---- server ----
+    property var serverState: ({})
+    property real serverStateAt: 0
     property var notices: []
     property var seenNotices: ({})
-    property var serverState: ({})
+    readonly property var unseen: notices.filter(n => !seenNotices[n.id])
+    readonly property bool alerting: unseen.some(n => n.level === "alert")
+    readonly property bool warning: unseen.some(n => n.level === "warn")
     property var summary: ({})
-    property string lastError: ""
-    property bool connected: false
+    property var license: null
+    property var checkout: []
 
-    // ---- local ----
-    property string nowTitle: ""
-    property string nowArtist: ""
-    property string nowStatus: "Stopped"
+    // ---- focus ----
+    property var focus: ({ mode: "idle", revision: 0, durationSeconds: 0, remainingMs: 0, endsAt: null, sessionsToday: 0, dailyGoal: 4 })
+    property real focusAnchor: 0
+    property int focusSeconds: 0
+    readonly property bool focusActive: focus.mode !== "idle"
+    readonly property bool focusRunning: focusActive && !!focus.endsAt
+
+    // ---- prayer ----
+    property var prayer: null
+    property bool prayerKnown: false
+    property int prayerOffset: 0      // minutes east of UTC at the saved location
+    property string localZone: ""
+    property real minute: Date.now()
+    readonly property var nextPrayer: Format.nextPrayer(prayer, minute)
+
+    // ---- shelf and Phone Drop ----
+    property var files: []
+    property bool filesKnown: false
+    property string transfer: ""
+    property var saved: ({})          // file id -> path it was downloaded to
+    property var drop: null
+    property var dropBefore: ({})
+    property bool dropBusy: false
+    property string dropError: ""
+    readonly property var dropped: drop ? files.filter(f => !dropBefore[f.id]) : []
+
+    // ---- this machine ----
     property string activeClass: ""
     property var usageToday: ({ date: "", activeSeconds: 0, apps: {}, games: {}, gameSessions: [] })
-    property var hostStats: ({ cpu: 0, mem: 0, disk: 0 })
-    property int focusRemaining: 0
-    property bool focusRunning: false
-    property string focusLabel: "Focus"
-    property bool popupOpen: false
-    property int unseenCount: 0
-    property string lastClip: ""
+    property var host: ({ cpu: 0, mem: 0, disk: 0 })
+    property var cpuSample: null
 
-    property bool ready: false
-
-    signal synced()
-
-    Component.onCompleted: {
-        configProcess.running = true
-        cacheProcess.running = true
-    }
-
-    // ---- config & cache via shell ----
-    Process {
-        id: configProcess
-        command: ["sh", "-c",
-            "mkdir -p \"$HOME/.config/panel\" \"$HOME/.local/share/panel\"; " +
-            "echo \"URL=${PANEL_SERVER:-}\"; " +
-            "echo \"TOKEN=$(cat \"$HOME/.config/panel/token\" 2>/dev/null)\"; " +
-            "echo \"CONF_URL=$(sed -n 's/.*\\\"server\\\"[[:space:]]*:[[:space:]]*\\\"\\\\([^\\\"]*\\\\)\\\".*/\\\\1/p' \"$HOME/.config/panel/config.json\" 2>/dev/null | head -1)\"; " +
-            "echo \"DEVICE=$(sed -n 's/.*\\\"deviceId\\\"[[:space:]]*:[[:space:]]*\\\"\\\\([^\\\"]*\\\\)\\\".*/\\\\1/p' \"$HOME/.config/panel/config.json\" 2>/dev/null | head -1)\""]
-        stdout: StdioCollector {
-            onStreamFinished: {
-                const lines = text.split("\n")
-                for (const line of lines) {
-                    if (line.startsWith("URL=")) { const v = line.slice(4); if (v) store.serverUrl = v }
-                    if (line.startsWith("CONF_URL=")) { const v = line.slice(9); if (v && !store.serverUrl) store.serverUrl = v }
-                    if (line.startsWith("TOKEN=")) { const v = line.slice(6); if (v) store.token = v }
-                    if (line.startsWith("DEVICE=")) { const v = line.slice(7); if (v) store.deviceId = v }
-                }
-                if (!store.serverUrl) store.serverUrl = "http://127.0.0.1:8787"
-                if (!store.deviceId) {
-                    store.deviceId = "omarchy-" + Math.random().toString(36).slice(2, 10)
-                    persistProcess.persistDevice(store.deviceId)
-                }
-                store.ready = true
-                store.pollAll()
-            }
-        }
-    }
-
-    Process {
-        id: cacheProcess
-        command: ["sh", "-c", "cat \"$HOME/.local/share/panel/cache.json\" 2>/dev/null"]
-        stdout: StdioCollector {
-            onStreamFinished: {
-                if (!text.trim()) return
-                try {
-                    const c = JSON.parse(text)
-                    store.cursor = c.cursor || 0
-                    store.records = c.records || {}
-                    store.seenNotices = c.seenNotices || {}
-                    store.usageToday = c.usageToday || store.usageToday
-                    store.focusRemaining = c.focusRemaining || 0
-                    store.focusRunning = c.focusRunning || false
-                    store.focusLabel = c.focusLabel || "Focus"
-                } catch (e) { /* corrupt cache, ignore */ }
-            }
-        }
-    }
-
-    Process {
-        id: persistProcess
-        function saveCache() {
-            const payload = JSON.stringify({
-                cursor: store.cursor, records: store.records, seenNotices: store.seenNotices,
-                usageToday: store.usageToday, focusRemaining: store.focusRemaining,
-                focusRunning: store.focusRunning, focusLabel: store.focusLabel
-            })
-            const b64 = Qt.btoa(unescape(encodeURIComponent(payload)))
-            command = ["sh", "-c", "printf '%s' '" + b64 + "' | base64 -d > \"$HOME/.local/share/panel/cache.json\""]
-            running = true
-        }
-        function persistDevice(id) {
-            command = ["sh", "-c", "printf '{\\\"server\\\":\\\"%s\\\",\\\"deviceId\\\":\\\"%s\\\"}' '' '" + id + "' > \"$HOME/.config/panel/config.json\""]
-            running = true
-        }
-    }
-
-    // ---- HTTP ----
-    function api(method, path, body, cb) {
-        const xhr = new XMLHttpRequest()
-        xhr.open(method, store.serverUrl + path, true)
-        xhr.setRequestHeader("Authorization", "Bearer " + store.token)
-        if (body !== null) xhr.setRequestHeader("Content-Type", "application/json")
-        xhr.timeout = 6000
-        xhr.onreadystatechange = function() {
-            if (xhr.readyState !== XMLHttpRequest.DONE) return
-            if (xhr.status >= 200 && xhr.status < 300) {
-                store.lastError = ""
-                store.connected = true
-                let parsed = null
-                try { parsed = JSON.parse(xhr.responseText) } catch (e) {}
-                if (cb) cb(parsed)
-            } else {
-                store.connected = false
-                store.lastError = "HTTP " + xhr.status
-            }
-        }
-        xhr.onerror = function() { store.connected = false; store.lastError = "offline" }
-        xhr.ontimeout = function() { store.connected = false; store.lastError = "timeout" }
-        xhr.send(body === null ? null : JSON.stringify(body))
-    }
-
-    // ---- local record helpers ----
     function nowMs() { return Date.now() }
 
-    function mergeRecord(r) {
-        const old = store.records[r.id]
-        if (old && (old.updatedAt > r.updatedAt || (old.updatedAt === r.updatedAt && old.deviceId >= r.deviceId))) return
-        if (old && old._dirty && !r._dirty) return
-        const copy = Object.assign({}, r)
-        store.records[r.id] = copy
+    function say(text) {
+        if (!/deleted\.$/.test(text)) undo = null
+        flash = text
+        flashTimer.restart()
+    }
+    Timer { id: flashTimer; interval: 4000; onTriggered: { store.flash = ""; store.undo = null } }
+
+    function notify(title, body) {
+        Quickshell.execDetached(["notify-send", "-a", "Panel", title, body])
     }
 
-    function saveRecord(kind, id, data) {
-        const rec = {
-            id: id || (kind + "-" + Math.random().toString(36).slice(2, 12)),
-            kind: kind,
-            updatedAt: store.nowMs(),
-            deleted: false,
-            deviceId: store.deviceId,
-            data: data
+    function openUrl(url) {
+        if (/^https:\/\//.test(url)) Quickshell.execDetached(["xdg-open", url])
+    }
+
+    // ---------------------------------------------------------------- startup
+
+    Component.onCompleted: boot.running = true
+
+    Process {
+        id: boot
+        command: ["sh", "-c", `
+            umask 077
+            mkdir -p "$HOME/.config/panel" "$HOME/.local/share/panel"
+            chmod 700 "$HOME/.local/share/panel"
+            touch "$HOME/.local/share/panel/cache.json"
+            chmod 600 "$HOME/.local/share/panel/cache.json"
+            printf '%s\\036' "\${PANEL_TOKEN:-$(cat "$HOME/.config/panel/token" 2>/dev/null)}"
+            cat "$HOME/.config/panel/config.json" 2>/dev/null
+            printf '\\036%s\\036' "$(timedatectl show -p Timezone --value 2>/dev/null)"
+            cat "$HOME/.local/share/panel/cache.json"`]
+        stdout: StdioCollector {
+            onStreamFinished: {
+                const part = text.split("\x1e")
+                store.token = (part[0] || "").trim()
+                try { store.config = JSON.parse(part[1]) || {} } catch (e) { store.config = {} }
+                store.localZone = (part[2] || "").trim()
+                store.loadCache(part[3] || "")
+                store.serverUrl = String(Quickshell.env("PANEL_SERVER") || store.config.server || "http://127.0.0.1:8787").replace(/\/+$/, "")
+                store.deviceId = store.config.deviceId || ""
+                if (!store.deviceId) {
+                    store.deviceId = "omarchy-" + Math.random().toString(36).slice(2, 10)
+                    store.setConfig({ deviceId: store.deviceId })
+                }
+                store.link = store.token ? "connecting" : "setup"
+                store.ready = true
+                store.tick()
+            }
         }
-        store.records[rec.id] = Object.assign({ _dirty: true }, rec)
-        store.dirty[rec.id] = true
-        if (kind === "setting" && id === "focus-state") applyFocusRecord(rec)
-        scheduleSync()
-        return rec
     }
 
-    function deleteRecord(kind, id) {
-        const rec = { id: id, kind: kind, updatedAt: store.nowMs(), deleted: true, deviceId: store.deviceId, data: {} }
-        store.records[id] = Object.assign({ _dirty: true }, rec)
-        store.dirty[id] = true
-        scheduleSync()
+    FileView { id: configFile; path: store.home + "/.config/panel/config.json"; preload: false; printErrors: false }
+    FileView { id: cacheFile; path: store.home + "/.local/share/panel/cache.json"; preload: false; printErrors: false }
+
+    function setConfig(patch) {
+        config = Object.assign({}, config, patch)
+        configFile.setText(JSON.stringify(config, null, 2) + "\n")
     }
 
-    function recordsOf(kind) {
+    function loadCache(text) {
+        let c
+        try { c = JSON.parse(text) } catch (e) { return }
+        cursor = c.cursor || 0
+        records = c.records || {}
+        const pending = {}
+        for (const id in records) if (records[id]._dirty) pending[id] = true
+        dirty = pending
+        seenNotices = c.seenNotices || {}
+        usageToday = c.usageToday || usageToday
+        if (c.prayer) prayer = c.prayer
+        rev++
+    }
+
+    Timer {
+        id: cacheTimer
+        interval: 1000
+        onTriggered: cacheFile.setText(JSON.stringify({
+            cursor: store.cursor, records: store.records, seenNotices: store.seenNotices,
+            usageToday: store.usageToday, prayer: store.prayer
+        }))
+    }
+    function saveCache() { if (!cacheTimer.running) cacheTimer.start() }
+
+    function connectTo(url, newToken) {
+        const clean = String(url || "").trim().replace(/\/+$/, "")
+        if (!/^https?:\/\/[^\s\/]+/.test(clean)) { say("Enter a server address starting with http:// or https://"); return false }
+        setConfig({ server: clean })
+        if (newToken && newToken !== token) {
+            tokenProc.environment = { PANEL_NEW_TOKEN: newToken }
+            tokenProc.running = true
+            token = newToken
+        }
+        // Another server numbers its changes from its own zero.
+        if (clean !== serverUrl) { cursor = 0; filesKnown = false; prayerKnown = false; license = null }
+        serverUrl = clean
+        generation++
+        jobs = ({})
+        failures = 0
+        retryAt = 0
+        pushInFlight = false
+        link = token ? "connecting" : "setup"
+        beat = 0
+        tick()
+        return true
+    }
+    Process {
+        id: tokenProc
+        command: ["sh", "-c", "umask 077; printf '%s' \"$PANEL_NEW_TOKEN\" > \"$HOME/.config/panel/token\"; chmod 600 \"$HOME/.config/panel/token\""]
+    }
+
+    // ------------------------------------------------------------------- HTTP
+
+    property var jobs: ({})           // "METHOD path" -> { xhr, at }
+    property int generation: 0
+    property int failures: 0
+    property real retryAt: 0
+
+    // cb(ok, status, body). Identical reads already on their way are not repeated.
+    function request(method, path, body, cb) {
+        const key = method + " " + path
+        if (method === "GET" && jobs[key]) return
+        const xhr = new XMLHttpRequest()
+        const mine = generation
+        const job = { xhr: xhr, at: nowMs(), done: false, finish: null }
+        job.finish = function(status, text) {
+            if (job.done) return
+            job.done = true
+            if (jobs[key] === job) delete jobs[key]
+            if (mine !== generation) return
+            let data = null
+            try { data = JSON.parse(text) } catch (e) {}
+            // Something else may be answering at this address: only a Panel reply connects.
+            if (status === 401) { link = "unauthorized"; retryAt = nowMs() + 30000 }
+            else if (status === 0 || (link !== "online" && !(path === "/api/focus" && data && data.mode))) linkDown()
+            else linkUp()
+            if (cb) cb(status >= 200 && status < 300, status, data)
+        }
+        xhr.onreadystatechange = function() {
+            if (xhr.readyState === XMLHttpRequest.DONE) job.finish(xhr.status, xhr.responseText)
+        }
+        jobs[key] = job
+        xhr.open(method, serverUrl + path, true)
+        xhr.setRequestHeader("Authorization", "Bearer " + token)
+        if (body === null) xhr.send()
+        else {
+            xhr.setRequestHeader("Content-Type", "application/json")
+            xhr.send(JSON.stringify(body))
+        }
+    }
+
+    // QML's XMLHttpRequest has no timeout of its own.
+    function dropStuckRequests() {
+        for (const key in jobs) {
+            const job = jobs[key]
+            if (nowMs() - job.at < 8000) continue
+            job.xhr.abort()
+            job.finish(0, "")
+        }
+    }
+
+    function linkUp() {
+        failures = 0
+        retryAt = 0
+        const returning = link !== "online"
+        link = "online"
+        if (returning) { beat = 0; Qt.callLater(tick) }
+    }
+
+    // One lost request is not an outage: say so only after the second.
+    function linkDown() {
+        failures++
+        retryAt = nowMs() + Math.min(30000, 1000 * Math.pow(2, failures))
+        if (failures >= 2) link = "offline"
+    }
+
+    function retryNow() {
+        failures = 0
+        retryAt = 0
+        beat = 0
+        if (link !== "setup") link = "connecting"
+        tick()
+    }
+
+    // ---------------------------------------------------------------- polling
+
+    property int beat: 0
+    Timer { interval: 2000; repeat: true; running: store.ready; onTriggered: store.tick() }
+
+    function tick() {
+        minute = nowMs()
+        dropStuckRequests()
+        if (!ready || !token || nowMs() < retryAt) return
+        if (link !== "online") { fetchFocus(); return }
+        const every = n => beat % n === 0
+        if (panelOpen || focusActive || every(3)) fetchFocus()
+        if (panelOpen || every(5)) request("GET", "/api/state", null, (ok, status, data) => {
+            if (ok && data) { serverState = data; serverStateAt = nowMs() }
+        })
+        if (panelOpen || every(3)) syncNow()
+        if (panelOpen || every(5)) fetchFiles()
+        if (every(5)) {
+            request("GET", "/api/notices", null, (ok, status, data) => { if (ok && data) notices = data.notices || [] })
+            request("GET", "/api/media", null, (ok, status, data) => { if (ok) { remote = data; remoteAnchor = nowMs() } })
+        }
+        if (every(panelOpen ? 5 : 30) || (prayer && prayer.nextPrayer && prayer.nextPrayer.at <= nowMs())) fetchPrayer()
+        if (every(30)) request("GET", "/api/usage/summary?days=7", null, (ok, status, data) => { if (ok && data) summary = data })
+        if (every(150)) {
+            request("GET", "/api/license", null, (ok, status, data) => { if (ok && data) license = data })
+            request("GET", "/api/checkout", null, (ok, status, data) => { if (ok && data) checkout = data.options || [] })
+        }
+        beat++
+    }
+
+    // ------------------------------------------------------------ record sync
+    // store-sync.tla.ts models saveRecord, syncNow, pull and mergeRecord.
+
+    function recordsOf(kind, revision) {
         const out = []
-        for (const id in store.records) {
-            const r = store.records[id]
-            if (r.kind === kind && !r.deleted) out.push(r)
-        }
-        out.sort(function(a, b) { return b.updatedAt - a.updatedAt })
+        for (const id in records) if (records[id].kind === kind && !records[id].deleted) out.push(records[id])
         return out
     }
 
-    function record(id) { return store.records[id] || null }
+    // True when the record was taken.
+    function mergeRecord(r) {
+        const old = records[r.id]
+        // A clipboard tombstone is final, even over a newer edit of ours.
+        const wiped = r.kind === "clip" && r.deleted
+        if (old && !wiped) {
+            if (old.updatedAt > r.updatedAt || (old.updatedAt === r.updatedAt && old.deviceId >= r.deviceId)) return false
+            if (old._dirty) return false
+        }
+        if (old && wiped && old.deleted && !old._dirty) return false
+        if (wiped) delete dirty[r.id]
+        records[r.id] = Object.assign({}, r)
+        return true
+    }
 
-    Timer {
-        id: syncTimer
-        interval: 400
-        repeat: false
-        onTriggered: store.syncNow()
-    }
-    function scheduleSync() {
+    function put(rec) {
+        records[rec.id] = Object.assign({ _dirty: true }, rec)
+        dirty[rec.id] = true
+        rev++
+        saveCache()
         syncTimer.restart()
+        return rec
     }
+
+    function saveRecord(kind, id, data) {
+        const old = id ? records[id] : null
+        return put({
+            id: id || (kind + "-" + nowMs().toString(36) + Math.random().toString(36).slice(2, 10)),
+            kind: kind, updatedAt: Math.max(nowMs(), old ? old.updatedAt + 1 : 0),
+            deleted: false, deviceId: deviceId, data: data
+        })
+    }
+
+    function deleteRecord(kind, id) {
+        const old = records[id]
+        put({ id: id, kind: kind, updatedAt: Math.max(nowMs(), old ? old.updatedAt + 1 : 0), deleted: true, deviceId: deviceId, data: {} })
+    }
+
+    // Deleting a task or note takes one press, so it can be taken back.
+    property var undo: null
+    function removeRecord(rec, what) {
+        undo = rec
+        deleteRecord(rec.kind, rec.id)
+        say(what + " deleted.")
+    }
+    function undoRemove() {
+        if (!undo) return
+        saveRecord(undo.kind, undo.id, undo.data)
+        flash = ""
+        undo = null
+    }
+
+    function patchRecord(rec, patch) { return saveRecord(rec.kind, rec.id, Object.assign({}, rec.data, patch)) }
+
+    Timer { id: syncTimer; interval: 400; onTriggered: store.syncNow() }
 
     function syncNow() {
-        if (!store.ready) return
+        if (!ready || !token || pushInFlight || nowMs() < retryAt) return
         const outgoing = []
-        for (const id in store.dirty) {
-            const r = store.records[id]
-            if (r) outgoing.push({
-                id: r.id, kind: r.kind, updatedAt: r.updatedAt, deleted: !!r.deleted,
-                deviceId: r.deviceId, data: r.data
-            })
+        for (const id in dirty) {
+            const r = records[id]
+            if (r) outgoing.push({ id: r.id, kind: r.kind, updatedAt: r.updatedAt, deleted: !!r.deleted, deviceId: r.deviceId, data: r.data })
         }
-        if (outgoing.length > 0) {
-            store.api("POST", "/api/sync/push", { deviceId: store.deviceId, records: outgoing }, function(resp) {
-                const rejected = (resp && resp.rejected) || []
-                for (const sent of outgoing) {
-                    const cur = store.records[sent.id]
-                    if (cur && cur.updatedAt === sent.updatedAt) {
-                        delete store.dirty[sent.id]
-                        cur._dirty = false
-                    }
-                    if (rejected.indexOf(sent.id) !== -1) {
-                        store.cursor = 0 // refetch winner
-                    }
+        if (outgoing.length === 0) { pull(); return }
+        pushInFlight = true
+        const mine = generation
+        request("POST", "/api/sync/push", { deviceId: deviceId, records: outgoing }, (ok, status, data) => {
+            pushInFlight = false
+            if (!ok) {
+                if (status === 400) say("The server refused a change. It is kept on this machine.")
+                return
+            }
+            const rejected = (data && data.rejected) || []
+            for (const sent of outgoing) {
+                const cur = records[sent.id]
+                if (cur && cur.updatedAt === sent.updatedAt) {
+                    delete dirty[sent.id]
+                    cur._dirty = false
                 }
-                store.pull()
-            })
-        } else {
-            store.pull()
-        }
+                if (rejected.indexOf(sent.id) !== -1) cursor = 0 // refetch winner
+            }
+            saveCache()
+            pull()
+        })
     }
 
     function pull() {
-        store.api("GET", "/api/sync/pull?since=" + store.cursor, null, function(resp) {
-            if (!resp) return
+        request("GET", "/api/sync/pull?since=" + cursor, null, (ok, status, data) => {
+            if (!ok || !data) return
+            lastSyncAt = nowMs()
             let changed = false
-            for (const r of (resp.records || [])) {
-                store.mergeRecord(r)
-                changed = true
-            }
-            store.cursor = resp.cursor
-            if (changed) {
-                store.applySyncedState()
-                store.synced()
-            }
-            persistProcess.saveCache()
+            for (const r of (data.records || [])) if (mergeRecord(r)) changed = true
+            if (changed) rev++
+            if (changed || data.cursor !== cursor) { cursor = data.cursor; saveCache() }
         })
-    }
-
-    function applySyncedState() {
-        const focus = store.records["focus-state"]
-        if (focus) applyFocusRecord(focus)
-    }
-
-    // ---- polling ----
-    Timer {
-        id: pollTimer
-        interval: 2000
-        repeat: true
-        running: store.ready
-        onTriggered: store.pollAll()
-    }
-
-    property int pollCount: 0
-    function pollAll() {
-        if (!store.ready) return
-        pollCount++
-        store.api("GET", "/api/state", null, function(st) { if (st) store.serverState = st })
-        if (pollCount % 5 === 0 || !store.connected) {
-            store.api("GET", "/api/sync/pull?since=" + store.cursor, null, function(resp) {
-                if (!resp) return
-                for (const r of (resp.records || [])) store.mergeRecord(r)
-                store.cursor = resp.cursor
-                store.applySyncedState()
-                store.synced()
-                persistProcess.saveCache()
-            })
-            store.api("GET", "/api/notices", null, function(resp) {
-                if (!resp) return
-                store.ingestNotices(resp.notices || [])
-            })
-            store.api("GET", "/api/usage/summary?days=7", null, function(s) { if (s) store.summary = s })
-        }
-        if (store.dirtyCount() > 0) store.scheduleSync()
-    }
-
-    function dirtyCount() {
-        let n = 0
-        for (const k in store.dirty) n++
-        return n
-    }
-
-    function ingestNotices(list) {
-        store.notices = list
-        let unseen = 0
-        for (const n of list) {
-            if (!store.seenNotices[n.id]) unseen++
-        }
-        store.unseenCount = unseen
-        store.noticesChanged()
     }
 
     function markNoticesSeen() {
-        for (const n of store.notices) store.seenNotices[n.id] = true
-        store.unseenCount = 0
-        persistProcess.saveCache()
+        if (unseen.length === 0) return
+        const seen = {}
+        for (const n of notices) seen[n.id] = true
+        seenNotices = seen
+        saveCache()
     }
 
-    function pushNotice(level, title, body) {
-        store.api("POST", "/api/notices", { level: level, title: title, body: body }, null)
+    // ------------------------------------------------------------------ focus
+
+    function fetchFocus() {
+        request("GET", "/api/focus", null, (ok, status, data) => { if (ok && data) applyFocus(data) })
     }
 
-    // ---- media: MPRIS via playerctl (Spotify, YouTube in browser, mpv, ...) ----
+    function applyFocus(next) {
+        // A timer started while offline keeps running here unless the shared one is in use.
+        if (focus.local && focusActive && next.mode === "idle") return
+        const finished = focusRunning && !focus.local && next.mode === "idle" && focusLeft() <= 1500
+        const was = focus.mode
+        focus = next
+        focusAnchor = nowMs()
+        focusSeconds = Math.ceil(focusLeft() / 1000)
+        if (finished) announce(was)
+    }
+
+    function focusLeft() {
+        return Math.max(0, focus.remainingMs - (focus.endsAt ? nowMs() - focusAnchor : 0))
+    }
+
+    function announce(mode) {
+        if (mode === "focus") notify("Focus complete", focus.sessionsToday + " of " + focus.dailyGoal + " sessions today.")
+        else notify(Format.modeLabel(mode) + " over", "Ready for the next focus session.")
+    }
+
     Timer {
-        id: mediaTimer
-        interval: 2000
-        repeat: true
-        running: store.ready
-        onTriggered: mediaProc.running = true
-    }
-    Process {
-        id: mediaProc
-        command: ["sh", "-c", "playerctl metadata --format '{{status}}|{{title}}|{{artist}}' 2>/dev/null | head -1"]
-        stdout: StdioCollector {
-            onStreamFinished: {
-                const t = text.trim()
-                if (!t) { store.nowStatus = "Stopped"; store.nowTitle = ""; store.nowArtist = ""; return }
-                const parts = t.split("|")
-                store.nowStatus = parts[0] || "Stopped"
-                store.nowTitle = parts[1] || ""
-                store.nowArtist = parts[2] || ""
-            }
-        }
-    }
-    function mediaCommand(cmd) {
-        mediaCmdProc.command = ["playerctl", cmd]
-        mediaCmdProc.running = true
-    }
-    Process { id: mediaCmdProc }
-
-    // ---- foreground app / active hours / games + host stats ----
-    Timer {
-        id: activityTimer
-        interval: 10000
-        repeat: true
-        running: store.ready
-        onTriggered: { activeProc.running = true; hostProc.running = true }
-    }
-    Process {
-        id: activeProc
-        command: ["sh", "-c",
-            "cls=$(hyprctl activewindow -j 2>/dev/null | sed -n 's/.*\"class\"[[:space:]]*:[[:space:]]*\"\\([^\"]*\\)\".*/\\1/p' | head -1); " +
-            "lock=$(loginctl show-session $(loginctl show-user \"$USER\" -p Display -n 2>/dev/null | head -1) -p LockedHint 2>/dev/null | cut -d= -f2); " +
-            "echo \"$cls|$lock\""]
-        stdout: StdioCollector {
-            onStreamFinished: {
-                const parts = text.trim().split("|")
-                const cls = parts[0] || ""
-                const locked = parts[1] === "yes"
-                store.activeClass = cls
-                if (locked || !cls) return
-                const d = new Date()
-                const date = d.getFullYear() + "-" + String(d.getMonth() + 1).padStart(2, "0") + "-" + String(d.getDate()).padStart(2, "0")
-                if (store.usageToday.date !== date) {
-                    store.usageToday = { date: date, activeSeconds: 0, apps: {}, games: {}, gameSessions: [] }
-                }
-                const u = store.usageToday
-                u.activeSeconds += 10
-                u.apps[cls] = (u.apps[cls] || 0) + 10
-                const lower = cls.toLowerCase()
-                if (lower.indexOf("steam_app") !== -1 || lower.indexOf("gamescope") !== -1 || lower.indexOf("wine") !== -1 || lower.indexOf("lutris") !== -1) {
-                    u.games[cls] = (u.games[cls] || 0) + 10
-                }
-                store.usageToday = u
-                store.usageSaveCounter = (store.usageSaveCounter || 0) + 1
-                if (store.usageSaveCounter >= 6) {
-                    store.usageSaveCounter = 0
-                    store.saveRecord("usage_day", "usage-" + store.deviceName + "-" + u.date + "-" + store.deviceId, u)
-                } else {
-                    persistProcess.saveCache()
-                }
-            }
-        }
-    }
-    property int usageSaveCounter: 0
-
-    Process {
-        id: hostProc
-        command: ["sh", "-c",
-            "cpu=$(awk '/^cpu / {t=$2+$3+$4+$5+$6+$7+$8; idle=$5+$6; if (pt>0) printf \"%.0f\", (1-(idle-pidle)/(t-pt))*100; pt=t; pidle=idle}' /proc/stat 2>/dev/null); " +
-            "mem=$(awk '/MemTotal/ {t=$2} /MemAvailable/ {a=$2} END {if (t>0) printf \"%.0f\", (1-a/t)*100}' /proc/meminfo); " +
-            "disk=$(df --output=pcent / 2>/dev/null | tail -1 | tr -dc '0-9'); " +
-            "echo \"${cpu:-0}|${mem:-0}|${disk:-0}\""]
-        stdout: StdioCollector {
-            onStreamFinished: {
-                const p = text.trim().split("|")
-                store.hostStats = { cpu: Number(p[0] || 0), mem: Number(p[1] || 0), disk: Number(p[2] || 0) }
-            }
-        }
-    }
-
-    // ---- clipboard ----
-    Timer {
-        id: clipTimer
-        interval: 2000
-        repeat: true
-        running: store.ready
-        onTriggered: clipProc.running = true
-    }
-    Process {
-        id: clipProc
-        command: ["sh", "-c", "wl-paste -n 2>/dev/null | head -c 8000"]
-        stdout: StdioCollector {
-            onStreamFinished: {
-                const t = text.trim()
-                if (!t || t.length > 8000 || t === store.lastClip) return
-                store.lastClip = t
-                const clips = store.recordsOf("clip")
-                if (clips.length > 0 && clips[0].data.text === t) return
-                store.saveRecord("clip", null, { text: t, source: store.activeClass || "wayland" })
-            }
-        }
-    }
-    function copyText(text) {
-        copyProc.command = ["sh", "-c", "printf '%s' \"$1\" | wl-copy", "sh", text]
-        copyProc.running = true
-    }
-    Process { id: copyProc }
-
-    // ---- focus ----
-    function applyFocusRecord(rec) {
-        const d = rec.data || {}
-        store.focusLabel = d.label || "Focus"
-        store.focusRunning = !!d.running
-        if (store.focusRunning && d.endsAt) {
-            store.focusRemaining = Math.max(0, Math.round(d.endsAt - Date.now() / 1000))
-        } else {
-            store.focusRemaining = d.remaining || 0
-        }
-    }
-    Timer {
-        id: focusTick
-        interval: 1000
+        interval: 250
         repeat: true
         running: store.focusRunning
         onTriggered: {
-            if (store.focusRemaining > 0) {
-                store.focusRemaining--
-                if (store.focusRemaining === 0) {
-                    store.focusRunning = false
-                    store.saveRecord("focus_session", null, {
-                        startedAt: Date.now(), duration: 0, label: store.focusLabel, completed: true
-                    })
-                    store.saveFocusState()
-                    notify("Focus complete", store.focusLabel + " done.")
+            const left = store.focusLeft()
+            store.focusSeconds = Math.ceil(left / 1000)
+            if (left > 0) return
+            if (store.focus.local) store.finishLocalFocus()
+            else store.fetchFocus()
+        }
+    }
+
+    function startFocus(mode, seconds) { focusCommand({ action: "start", mode: mode, durationSeconds: seconds || Format.modeSeconds(mode) }) }
+    function pauseFocus() { focusCommand({ action: "pause" }) }
+    function resumeFocus() { focusCommand({ action: "start" }) }
+    function resetFocus() { focusCommand({ action: "reset" }) }
+    function finishFocus() { focusCommand({ action: "complete" }) }
+    function setGoal(goal) { if (goal >= 1 && goal <= 100) focusCommand({ action: "set_goal", dailyGoal: goal }) }
+    function toggleFocus(mode) {
+        if (focusRunning) pauseFocus()
+        else if (focusActive) resumeFocus()
+        else startFocus(mode || "focus")
+    }
+
+    function focusCommand(command, retried) {
+        if (!online || focus.local) { localFocusCommand(command); return }
+        const before = focus.mode
+        request("POST", "/api/focus", Object.assign({ expectedRevision: focus.revision }, command), (ok, status, data) => {
+            if (ok && data) { applyFocus(data); return }
+            if (status === 409 && data) {
+                applyFocus(data)
+                // Only the revision moved on: the command still means the same thing.
+                if (!retried && data.mode === before) focusCommand(command, true)
+                else say("The timer was changed on another device.")
+            } else if (status !== 0) fetchFocus()
+        })
+    }
+
+    function localFocusCommand(c) {
+        const left = focusLeft()
+        const next = Object.assign({}, focus, { local: true })
+        if (c.action === "start" && c.mode && !focusActive) {
+            next.mode = c.mode
+            next.durationSeconds = c.durationSeconds
+            next.remainingMs = c.durationSeconds * 1000
+            next.endsAt = nowMs() + next.remainingMs
+        } else if (c.action === "start" && focusActive) { next.remainingMs = left; next.endsAt = nowMs() + left }
+        else if (c.action === "pause") { next.remainingMs = left; next.endsAt = null }
+        else if (c.action === "reset") { next.mode = "idle"; next.remainingMs = 0; next.endsAt = null; next.local = false }
+        else if (c.action === "complete") { finishLocalFocus(); return }
+        else { say("Connect to the server to change the daily goal."); return }
+        focus = next
+        focusAnchor = nowMs()
+        focusSeconds = Math.ceil(focusLeft() / 1000)
+    }
+
+    function finishLocalFocus() {
+        const was = focus.mode, seconds = focus.durationSeconds - Math.round(focusLeft() / 1000)
+        focus = Object.assign({}, focus, {
+            local: false, mode: "idle", endsAt: null, remainingMs: 0,
+            sessionsToday: focus.sessionsToday + (was === "focus" ? 1 : 0)
+        })
+        if (was === "focus") saveRecord("focus_session", null, { startedAt: nowMs() - seconds * 1000, duration: seconds, label: "Focus", completed: true })
+        announce(was)
+    }
+
+    // ----------------------------------------------------------------- prayer
+
+    function applyPrayer(data) {
+        prayer = data
+        prayerKnown = true
+        saveCache()
+    }
+    function fetchPrayer() { request("GET", "/api/prayer", null, (ok, status, data) => { if (ok) applyPrayer(data) }) }
+    function setPrayer(location) {
+        if (!online) { say("Connect to the server to change prayer times."); return }
+        request("PUT", "/api/prayer", location, (ok, status, data) => {
+            if (ok) applyPrayer(data)
+            else say("That location was not accepted.")
+        })
+    }
+
+    // Prayer times read in the location's own time zone, whatever this machine uses.
+    readonly property string prayerZone: prayer && prayer.location ? prayer.location.timezone : ""
+    readonly property string prayerDay: prayer ? prayer.date : ""
+    onPrayerZoneChanged: readOffset()
+    onPrayerDayChanged: readOffset()
+    function readOffset() {
+        if (!prayerZone) return
+        offsetProc.environment = { TZ: prayerZone }
+        offsetProc.running = true
+    }
+    Process {
+        id: offsetProc
+        command: ["date", "+%z"]
+        stdout: StdioCollector {
+            onStreamFinished: {
+                const m = /^([+-])(\d\d)(\d\d)/.exec(text)
+                if (m) store.prayerOffset = (m[1] === "-" ? -1 : 1) * (Number(m[2]) * 60 + Number(m[3]))
+            }
+        }
+    }
+    function prayerTime(ms) { return Format.zonedTime(ms, prayerOffset) }
+
+    // ------------------------------------------------------------------ shelf
+
+    function fetchFiles() {
+        request("GET", "/api/shelf", null, (ok, status, data) => {
+            if (!ok || !data) return
+            filesKnown = true
+            const next = data.files || []
+            if (next.map(f => f.id).join() !== files.map(f => f.id).join()) files = next
+        })
+    }
+
+    function deleteFile(id) {
+        files = files.filter(f => f.id !== id)
+        request("DELETE", "/api/shelf/" + id, null, (ok, status) => { if (!ok && status !== 404) say("Could not delete the file."); fetchFiles() })
+    }
+
+    property var uploads: []
+    function pickFiles() { if (!pickProc.running) pickProc.running = true }
+    readonly property bool picking: pickProc.running
+    Process {
+        id: pickProc
+        command: ["omarchy-file-select", "--title", "Add to shelf", "--multiple"]
+        stdout: StdioCollector {
+            onStreamFinished: {
+                const paths = text.split("\n").filter(p => p.startsWith("/"))
+                if (paths.length === 0) return
+                store.uploads = store.uploads.concat(paths)
+                store.uploadNext()
+            }
+        }
+    }
+    function uploadNext() {
+        if (uploadProc.running || uploads.length === 0) return
+        const path = uploads[0]
+        uploads = uploads.slice(1)
+        transfer = "Uploading " + path.split("/").pop()
+        uploadProc.environment = {
+            PANEL_T: token, PANEL_U: serverUrl + "/api/shelf",
+            PANEL_F: "file=@\"" + path.replace(/(["\\])/g, "\\$1") + "\""
+        }
+        uploadProc.running = true
+    }
+    // The token goes in on stdin: arguments are readable by every process.
+    Process {
+        id: uploadProc
+        command: ["sh", "-c", "printf 'Authorization: Bearer %s\\n' \"$PANEL_T\" | curl -sS -m 180 -o /dev/null -w '%{http_code}' -H @- -F \"$PANEL_F\" \"$PANEL_U\""]
+        stdout: StdioCollector {
+            onStreamFinished: {
+                const status = Number(text.trim())
+                store.transfer = ""
+                store.say(status === 201 ? "Added to the shelf."
+                    : status === 413 ? "Files can be up to 10 MB."
+                    : status === 415 ? "Only images, PDF, ZIP, video and text files are accepted."
+                    : status === 429 ? "Too many uploads. Try again in a minute."
+                    : status === 507 ? "The shelf is full. Delete a file first."
+                    : "Upload failed. Check the connection and try again.")
+                store.fetchFiles()
+            }
+        }
+        onExited: store.uploadNext()
+    }
+
+    function downloadFile(file) {
+        if (saved[file.id]) { Quickshell.execDetached(["xdg-open", saved[file.id]]); return }
+        if (downloadProc.running) return
+        transfer = "Downloading " + file.name
+        downloadProc.fileId = file.id
+        downloadProc.environment = {
+            PANEL_T: token, PANEL_U: serverUrl + "/api/shelf/" + encodeURIComponent(file.id),
+            PANEL_N: String(file.name).replace(/[\/\x00-\x1f]/g, "_").replace(/^[.-]+/, "") || "file"
+        }
+        downloadProc.running = true
+    }
+    Process {
+        id: downloadProc
+        property string fileId: ""
+        command: ["sh", "-c", `
+            dir=$(xdg-user-dir DOWNLOAD 2>/dev/null); dir=\${dir:-$HOME/Downloads}; mkdir -p "$dir"
+            dest=$dir/$PANEL_N; n=1
+            while [ -e "$dest" ]; do dest="$dir/$n-$PANEL_N"; n=$((n + 1)); done
+            printf 'Authorization: Bearer %s\\n' "$PANEL_T" | curl -fsS -m 180 -H @- -o "$dest" "$PANEL_U" && printf '%s' "$dest"`]
+        stdout: StdioCollector {
+            onStreamFinished: {
+                store.transfer = ""
+                if (!text) { store.say("Download failed. The file may have expired."); store.fetchFiles(); return }
+                const next = Object.assign({}, store.saved)
+                next[downloadProc.fileId] = text
+                store.saved = next
+                store.say("Saved to " + text.replace(store.home, "~"))
+            }
+        }
+    }
+
+    function createDrop(uses) {
+        if (dropBusy) return
+        dropBusy = true
+        dropError = ""
+        const before = {}
+        for (const f of files) before[f.id] = true
+        request("POST", "/api/phone-drop/tokens", { maxUses: uses }, (ok, status, data) => {
+            dropBusy = false
+            if (ok && data) {
+                dropBefore = before
+                // The lifetime is measured here, so a skewed server clock cannot shorten it.
+                drop = { url: data.uploadUrl, until: nowMs() + 300000, uses: data.maxUses, maxBytes: data.maxFileBytes }
+            } else dropError = status === 503 ? "Phone Drop is off. Set phone_drop_origin in the server config to an address your phone can open."
+                : status === 429 ? "Too many links. Try again in a minute."
+                : "Could not create a link. Check the connection and try again."
+        })
+    }
+
+    // -------------------------------------------------------------- clipboard
+
+    property var ignoredClips: ({})
+    property bool clipPrimed: false
+
+    // Emits one JSON line per copy: the text, or null for anything to leave alone.
+    Process {
+        id: clipWatch
+        running: store.ready && store.captureClips
+        command: ["wl-paste", "--type", "text", "--watch", "sh", "-c",
+            "case $CLIPBOARD_STATE in nil|clear|sensitive) echo null; exit;; esac; " +
+            "if wl-paste --list-types 2>/dev/null | grep -qx x-kde-passwordManagerHint; then echo null; exit; fi; " +
+            "head -c 32001 | jq -Rsc ."]
+        onStarted: { store.clipPrimed = false; clipPrimeTimer.restart() }
+        onExited: if (store.captureClips) clipRestart.restart()
+        stdout: SplitParser {
+            onRead: line => {
+                let text = null
+                try { text = JSON.parse(line) } catch (e) {}
+                // wl-paste starts by repeating what was already on the clipboard.
+                if (!store.clipPrimed) { store.clipPrimed = true; return }
+                if (typeof text === "string") store.addClip(text)
+            }
+        }
+    }
+    Timer { id: clipPrimeTimer; interval: 1500; onTriggered: store.clipPrimed = true }
+    Timer { id: clipRestart; interval: 10000; onTriggered: clipWatch.running = store.captureClips }
+
+    function addClip(text) {
+        if (!text.trim() || text.length > 8000 || ignoredClips[text]) return
+        const same = clips.find(c => c.data.text === text)
+        if (same) { if (same !== clips[0]) patchRecord(same, {}); return }
+        saveRecord("clip", null, { text: text, source: (activeClass || "Omarchy").slice(0, 60), pinned: false })
+    }
+
+    // secret: keep it out of this and any other clipboard history.
+    function copyText(text, secret) {
+        if (secret) ignoredClips[text] = true
+        copyProc.environment = { PANEL_COPY: text }
+        copyProc.command = ["sh", "-c", "printf '%s' \"$PANEL_COPY\" | wl-copy" + (secret ? " --sensitive" : "")]
+        copyProc.running = true
+        say("Copied.")
+    }
+    Process { id: copyProc }
+
+    // Wipes the text on every device. The server drops the content whatever the clocks say.
+    function redactClip(clip) {
+        put({ id: clip.id, kind: "clip", updatedAt: Math.max(nowMs(), clip.updatedAt + 1), deleted: true, deviceId: deviceId, data: { redacted: true } })
+        clearIfCopied.environment = { PANEL_COPY: clip.data.text || "" }
+        clearIfCopied.running = true
+    }
+    Process {
+        id: clearIfCopied
+        command: ["sh", "-c", "[ \"$(wl-paste -n 2>/dev/null)\" = \"$PANEL_COPY\" ] && wl-copy --clear"]
+    }
+
+    function clearClips() {
+        const gone = clips.filter(c => !c.data.pinned)
+        for (const c of gone) deleteRecord("clip", c.id)
+        say(gone.length === 1 ? "Cleared 1 snippet." : "Cleared " + gone.length + " snippets.")
+    }
+
+    // ------------------------------------------------------------------ media
+
+    property var remote: null
+    property real remoteAnchor: 0
+    property real positionMs: 0
+    readonly property var player: {
+        const list = Mpris.players ? Mpris.players.values : []
+        return list.find(p => p.isPlaying && p.trackTitle) || list.find(p => p.trackTitle) || null
+    }
+    readonly property bool remoteActive: !!remote && remote.deviceId !== deviceId && remote.playback === "playing" && !(player && player.isPlaying)
+    readonly property string trackTitle: remoteActive ? (remote.title || "") : player ? player.trackTitle : ""
+    readonly property string trackArtist: remoteActive ? (remote.artist || "") : player ? (player.trackArtist || "") : ""
+    readonly property string trackAlbum: remoteActive ? (remote.album || "") : player ? (player.trackAlbum || "") : ""
+    readonly property real trackMs: remoteActive ? (remote.durationMs || 0)
+        : player && player.lengthSupported && player.length > 0 && player.length < 86400 ? player.length * 1000 : 0
+    readonly property bool playing: remoteActive || (!!player && player.isPlaying)
+    readonly property string trackSource: remoteActive ? "another device" : player ? (player.identity || "") : ""
+    readonly property string trackKey: trackTitle + "\n" + trackArtist
+
+    function readPosition() {
+        positionMs = remoteActive ? Math.min(trackMs || Infinity, (remote.positionMs || 0) + nowMs() - remoteAnchor)
+            : player && player.positionSupported ? player.position * 1000 : 0
+    }
+    Timer { interval: 250; repeat: true; triggeredOnStart: true; running: store.panelOpen && store.playing; onTriggered: store.readPosition() }
+
+    function seekTo(ms) {
+        if (!player || remoteActive || !player.canSeek) return
+        player.position = ms / 1000
+        positionMs = ms
+        relayTimer.restart()
+    }
+
+    onTrackKeyChanged: { readPosition(); findLyrics(); relayTimer.restart() }
+    onPlayingChanged: { readPosition(); relayTimer.restart() }
+    onShareMediaChanged: relayTimer.restart()
+    onOnlineLyricsChanged: findLyrics()
+
+    Timer { id: relayTimer; interval: 800; onTriggered: store.relay() }
+    Timer { interval: 30000; repeat: true; running: store.shareMedia && !!store.player && store.player.isPlaying; onTriggered: store.relay() }
+
+    property bool relaying: false
+    function relay() {
+        if (!online) return
+        const active = shareMedia && player && player.trackTitle
+        if (!active && !relaying) return
+        const body = { deviceId: deviceId, playback: !active ? "stopped" : player.isPlaying ? "playing" : "paused" }
+        if (active) {
+            const cut = s => String(s).slice(0, 170)
+            const length = player.lengthSupported && player.length > 0 && player.length < 86400 ? Math.round(player.length * 1000) : 0
+            body.title = cut(player.trackTitle)
+            if (player.trackArtist) body.artist = cut(player.trackArtist)
+            if (player.trackAlbum) body.album = cut(player.trackAlbum)
+            if (length) body.durationMs = length
+            if (player.positionSupported) body.positionMs = Math.max(0, Math.min(length || 86400000, Math.round(player.position * 1000)))
+            if (lyrics.id && lyrics.key === trackKey) body.lyrics = { lrclibId: lyrics.id, instrumental: !!lyrics.instrumental, hasSyncedLyrics: lyrics.lines.length > 0 }
+        }
+        relaying = !!active
+        request("PUT", "/api/media", body, null)
+    }
+
+    // Lyrics come from the player's own metadata, or from LRCLIB once the user
+    // turns that on: the lookup sends the track's title and artist to lrclib.net.
+    property var lyrics: ({ key: "", lines: [] })
+    property var lyricsCache: ({})
+    readonly property int lyricIndex: lyrics.key === trackKey ? Lrc.indexAt(lyrics.lines, positionMs + 150) : -1
+
+    function setLyrics(found) {
+        lyricsCache[found.key] = found
+        if (found.key === trackKey) { lyrics = found; if (found.id) relayTimer.restart() }
+    }
+    function findLyrics() {
+        const key = trackKey
+        lyrics = { key: key, lines: [] }
+        if (!trackTitle) return
+        const embedded = !remoteActive && player && player.metadata ? Lrc.parse(player.metadata["xesam:asText"]) : []
+        if (embedded.length > 0) { setLyrics({ key: key, lines: embedded }); return }
+        if (!onlineLyrics) return
+        if (lyricsCache[key]) { lyrics = lyricsCache[key]; return }
+        const id = remoteActive && remote.lyrics ? remote.lyrics.lrclibId : null
+        if (!id && !trackArtist) return
+        let url = "https://lrclib.net/api/get"
+        if (id) url += "/" + Number(id)
+        else {
+            url += "?track_name=" + encodeURIComponent(trackTitle) + "&artist_name=" + encodeURIComponent(trackArtist)
+            if (trackAlbum) url += "&album_name=" + encodeURIComponent(trackAlbum)
+            if (trackMs) url += "&duration=" + Math.round(trackMs / 1000)
+        }
+        const xhr = new XMLHttpRequest()
+        xhr.onreadystatechange = function() {
+            if (xhr.readyState !== XMLHttpRequest.DONE || xhr.status === 0) return
+            let data = null
+            try { data = JSON.parse(xhr.responseText) } catch (e) {}
+            setLyrics({
+                key: key, id: xhr.status === 200 && data ? Number(data.id) || 0 : 0,
+                instrumental: !!(data && data.instrumental), lines: data && data.syncedLyrics ? Lrc.parse(data.syncedLyrics) : []
+            })
+        }
+        xhr.open("GET", url, true)
+        xhr.send()
+    }
+
+    // ----------------------------------------------------------- this machine
+
+    Timer {
+        interval: store.panelOpen ? 3000 : 10000
+        repeat: true
+        triggeredOnStart: true
+        running: store.ready
+        onTriggered: hostProc.running = true
+    }
+    Process {
+        id: hostProc
+        command: ["sh", "-c",
+            "head -1 /proc/stat; awk '/MemTotal/ {t=$2} /MemAvailable/ {a=$2} END {if (t>0) print (1-a/t)*100}' /proc/meminfo; " +
+            "df --output=pcent / 2>/dev/null | tail -1 | tr -dc '0-9'"]
+        stdout: StdioCollector {
+            onStreamFinished: {
+                const lines = text.split("\n")
+                const t = (lines[0] || "").trim().split(/\s+/).slice(1, 9).map(Number)
+                const total = t.reduce((a, b) => a + b, 0), idle = (t[3] || 0) + (t[4] || 0)
+                const last = store.cpuSample
+                store.cpuSample = { total: total, idle: idle }
+                store.host = {
+                    cpu: last && total > last.total ? (1 - (idle - last.idle) / (total - last.total)) * 100 : store.host.cpu,
+                    mem: Number(lines[1]) || 0, disk: Number(lines[2]) || 0
                 }
             }
         }
     }
-    function startFocus(minutes) {
-        store.focusRunning = true
-        store.focusRemaining = Math.round(minutes * 60)
-        store.saveFocusState()
-    }
-    function pauseFocus() {
-        store.focusRunning = false
-        store.saveFocusState()
-    }
-    function resumeFocus() {
-        if (store.focusRemaining <= 0) return
-        store.focusRunning = true
-        store.saveFocusState()
-    }
-    function saveFocusState() {
-        store.saveRecord("setting", "focus-state", {
-            remaining: store.focusRemaining,
-            endsAt: Date.now() / 1000 + store.focusRemaining,
-            running: store.focusRunning,
-            label: store.focusLabel
-        })
+
+    Timer { interval: 10000; repeat: true; running: store.ready; onTriggered: activeProc.running = true }
+    Process {
+        id: activeProc
+        command: ["sh", "-c",
+            "cls=$(hyprctl activewindow -j 2>/dev/null | jq -r '.class // empty'); " +
+            "lock=$(loginctl show-session \"$XDG_SESSION_ID\" -p LockedHint --value 2>/dev/null); " +
+            "echo \"$lock|$cls\""]
+        stdout: StdioCollector {
+            onStreamFinished: {
+                const line = text.trim(), split = line.indexOf("|")
+                const cls = line.slice(split + 1)
+                store.activeClass = cls
+                if (line.slice(0, split) === "yes" || !cls) return
+                const date = Qt.formatDate(new Date(), "yyyy-MM-dd")
+                const u = store.usageToday.date === date ? JSON.parse(JSON.stringify(store.usageToday))
+                    : { date: date, activeSeconds: 0, apps: {}, games: {}, gameSessions: [] }
+                u.activeSeconds += 10
+                u.apps[cls] = (u.apps[cls] || 0) + 10
+                if (/steam_app|gamescope|wine|lutris/i.test(cls)) u.games[cls] = (u.games[cls] || 0) + 10
+                store.usageToday = u
+                if (u.activeSeconds % 60 === 0) store.saveRecord("usage_day", "usage-omarchy-" + date + "-" + store.deviceId, u)
+            }
+        }
     }
 
     // ---- AI usage files (best effort, same aliases as the Mac app) ----
-    Timer {
-        id: aiTimer
-        interval: 60000
-        repeat: true
-        running: store.ready
-        onTriggered: aiProc.running = true
-    }
+    Timer { interval: 60000; repeat: true; triggeredOnStart: true; running: store.ready; onTriggered: aiProc.running = true }
     Process {
         id: aiProc
         command: ["sh", "-c",
             "for f in \"$HOME/.codex/usage.json\" \"$HOME/.codex/limits.json\" \"$HOME/.claude/usage.json\" \"$HOME/.claude/limits.json\" \"$HOME/.local/share/opencode/usage.json\" \"$HOME/.local/share/opencode-go/usage.json\"; do " +
             "[ -f \"$f\" ] && { echo \"FILE=$f\"; cat \"$f\"; echo; }; done"]
-        stdout: StdioCollector {
-            onStreamFinished: {
-                const blocks = text.split("FILE=")
-                for (const block of blocks) {
-                    if (!block.trim()) continue
-                    const nl = block.indexOf("\n")
-                    if (nl === -1) continue
-                    const path = block.slice(0, nl)
-                    let provider = ""
-                    if (path.indexOf(".codex") !== -1) provider = "codex"
-                    else if (path.indexOf(".claude") !== -1) provider = "claude-code"
-                    else if (path.indexOf("opencode-go") !== -1) provider = "opencode-go"
-                    else if (path.indexOf("opencode") !== -1) provider = "opencode"
-                    if (!provider) continue
-                    let obj
-                    try { obj = JSON.parse(block.slice(nl + 1)) } catch (e) { continue }
-                    const used = num(obj, ["tokensUsed", "tokens_used", "used_tokens", "total_tokens"])
-                    const limit = num(obj, ["tokenLimit", "token_limit", "limit", "max_tokens", "max"])
-                    let pct = num(obj, ["percentUsed", "percent_used", "used_percent", "utilization"])
-                    if (pct === null && used !== null && limit) pct = Math.round(used / limit * 1000) / 10
-                    if (pct === null && used === null) continue
-                    const data = { provider: provider }
-                    if (obj.plan) data.plan = String(obj.plan)
-                    if (used !== null) data.tokensUsed = Math.round(used)
-                    if (limit !== null) data.tokenLimit = Math.round(limit)
-                    if (pct !== null) data.percentUsed = pct
-                    let reset = num(obj, ["resetsAt", "resets_at", "reset_at", "reset"])
-                    if (reset !== null) data.resetsAt = Math.round(reset < 100000000000 ? reset * 1000 : reset)
-                    store.saveRecord("ai_usage", "ai-" + provider + "-" + store.deviceId, data)
-                }
-            }
+        stdout: StdioCollector { onStreamFinished: store.readAiUsage(text) }
+    }
+    function readAiUsage(text) {
+        for (const block of text.split("FILE=")) {
+            const nl = block.indexOf("\n")
+            if (nl === -1) continue
+            const path = block.slice(0, nl)
+            const provider = path.indexOf(".codex") !== -1 ? "codex" : path.indexOf(".claude") !== -1 ? "claude-code"
+                : path.indexOf("opencode-go") !== -1 ? "opencode-go" : "opencode"
+            let obj
+            try { obj = JSON.parse(block.slice(nl + 1)) } catch (e) { continue }
+            const used = num(obj, ["tokensUsed", "tokens_used", "used_tokens", "total_tokens"])
+            const limit = num(obj, ["tokenLimit", "token_limit", "limit", "max_tokens", "max"])
+            let pct = num(obj, ["percentUsed", "percent_used", "used_percent", "utilization"])
+            if (pct === null && used !== null && limit) pct = Math.round(used / limit * 1000) / 10
+            if (pct === null && used === null) continue
+            const data = { provider: provider }
+            if (obj.plan) data.plan = String(obj.plan)
+            if (used !== null) data.tokensUsed = Math.round(used)
+            if (limit !== null) data.tokenLimit = Math.round(limit)
+            if (pct !== null) data.percentUsed = pct
+            const reset = num(obj, ["resetsAt", "resets_at", "reset_at", "reset"])
+            if (reset !== null) data.resetsAt = Math.round(reset < 100000000000 ? reset * 1000 : reset)
+            const id = "ai-" + provider + "-" + deviceId, old = records[id]
+            if (!old || JSON.stringify(old.data) !== JSON.stringify(data)) saveRecord("ai_usage", id, data)
         }
     }
     function num(obj, keys) {
@@ -529,12 +927,14 @@ Item {
         return null
     }
 
-    // ---- notifications ----
-    function notify(title, body) {
-        notifyProc.command = ["notify-send", "-a", "Panel", title, body]
-        notifyProc.running = true
-    }
-    Process { id: notifyProc }
+    // ---------------------------------------------------------------- updates
 
-    function leaveForLater() {}
+    property string updateNote: ""
+    readonly property bool updating: updateProc.running
+    function checkUpdates() { updateNote = "Checking…"; updateProc.running = true }
+    Process {
+        id: updateProc
+        command: ["sh", "-c", "\"$HOME/.local/bin/panel-update\" 2>&1 | tail -1"]
+        stdout: StdioCollector { onStreamFinished: store.updateNote = text.trim().replace(/^panel-update: /, "") || "Updater not installed" }
+    }
 }

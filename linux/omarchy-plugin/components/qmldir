@@ -1,0 +1,15 @@
+singleton Theme 1.0 Theme.qml
+Action 1.0 Action.qml
+ConfirmAction 1.0 ConfirmAction.qml
+Field 1.0 Field.qml
+Figure 1.0 Figure.qml
+Heading 1.0 Heading.qml
+Label 1.0 Label.qml
+ListRow 1.0 ListRow.qml
+Meter 1.0 Meter.qml
+Page 1.0 Page.qml
+QrCode 1.0 QrCode.qml
+Rows 1.0 Rows.qml
+Rule 1.0 Rule.qml
+Segments 1.0 Segments.qml
+SwitchRow 1.0 SwitchRow.qml

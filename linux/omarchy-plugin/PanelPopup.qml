@@ -2,113 +2,187 @@ import QtQuick
 import QtQuick.Layouts
 import qs.Commons as Commons
 import qs.Ui
+import "components"
+import "."
 
-// Popout anchored to the bar widget; follows the Omarchy theme tokens.
-PopupCard {
+// The popout under the bar widget. KeyboardPanel gives it real keyboard focus,
+// so fields can be typed in and every page works without the pointer.
+KeyboardPanel {
     id: root
-    property var store
-    property var barRoot
-    property string page: "nowplaying"
-    property color fg: Commons.Color.popups.text
-    property string mono: Commons.Style.font.family
 
-    anchorItem: barRoot || null
-    bar: (barRoot && barRoot.bar) ? barRoot.bar : null
-    owner: barRoot || null
-    open: barRoot ? barRoot.popupOpen : false
-    contentWidth: root.fittedContentWidth(Commons.Style.space(400))
-    contentHeight: root.fittedContentHeight(Commons.Style.space(460))
-
+    property string page: "today"
+    property string section: ""
     readonly property var pages: [
-        { id: "nowplaying", label: "Now" },
-        { id: "today", label: "Today" },
-        { id: "tasks", label: "Tasks" },
-        { id: "notes", label: "Notes" },
-        { id: "focus", label: "Focus" },
-        { id: "usage", label: "Usage" },
-        { id: "system", label: "System" },
-        { id: "server", label: "Server" },
-        { id: "shelf", label: "Shelf" },
+        { id: "today", label: "Today" }, { id: "focus", label: "Focus" }, { id: "music", label: "Music" },
+        { id: "tasks", label: "Tasks" }, { id: "clips", label: "Clips" }, { id: "server", label: "Server" },
         { id: "settings", label: "Settings" }
     ]
 
-    ColumnLayout {
-        width: parent.width
-        height: root.contentHeight
-        spacing: 8
+    // One size for every page: switching never moves the card.
+    contentWidth: root.fittedContentWidth(Commons.Style.space(460))
+    contentHeight: root.fittedContentHeight(Commons.Style.space(500))
+    focusTarget: loadedContent ? loadedContent.keys : null
+    // The file chooser is a window of its own; step aside while it is up.
+    yielding: Store.picking
 
-        // Tabs
-        ListView {
-            Layout.fillWidth: true
-            Layout.preferredHeight: 30
-            orientation: ListView.Horizontal
-            spacing: 3
-            clip: true
-            model: root.pages
-            delegate: Rectangle {
-                required property var modelData
-                width: tabText.implicitWidth + 16
-                height: 26
-                radius: 8
-                color: root.page === modelData.id ? Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.16) : "transparent"
-                Text {
-                    id: tabText
-                    anchors.centerIn: parent
-                    textFormat: Text.PlainText
-                    text: modelData.label
-                    color: root.page === modelData.id ? root.fg : Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.55)
-                    font.family: root.mono
-                    font.pixelSize: 11
+    function go(id, what) {
+        section = what || ""
+        page = id
+        if (loadedContent) loadedContent.show()
+    }
+    function grabKeys() { if (loadedContent) loadedContent.keys.forceActiveFocus() }
+
+    onOpenChanged: {
+        Store.openPanels += open ? 1 : -1
+        if (open) Store.tick()
+        else Store.markNoticesSeen()
+    }
+    Component.onDestruction: if (open) Store.openPanels--
+
+    content: Component {
+        Item {
+            id: body
+            property alias keys: catcher
+            readonly property var current: loader.item
+
+            function show() {
+                if (current && typeof current.open === "function" && root.section) current.open(root.section)
+                root.section = ""
+                catcher.forceActiveFocus()
+            }
+
+            PanelKeyCatcher {
+                id: catcher
+                anchors.fill: parent
+
+                // Keys belong to a field while it is being typed in.
+                readonly property Item focused: catcher.Window.activeFocusItem
+                readonly property bool typing: !!focused && focused !== catcher && "cursorPosition" in focused
+                blocked: typing
+
+                onCloseRequested: if (!body.current || !body.current.back()) root.close()
+                onMoveRequested: (dx, dy) => {
+                    if (dx !== 0) body.turn(dx)
+                    else if (body.current) body.current.step(dy)
                 }
-                MouseArea {
+                onActivateRequested: if (body.current) body.current.activate()
+                onDeleteRequested: if (body.current) body.current.remove()
+                onTabRequested: direction => {
+                    const next = (focused || catcher).nextItemInFocusChain(direction > 0)
+                    if (next) next.forceActiveFocus(Qt.TabFocusReason)
+                }
+                onTextKey: (text, modifiers) => {
+                    if (body.current && body.current.key(text)) return
+                    const n = Number(text)
+                    if (n >= 1 && n <= root.pages.length) root.go(root.pages[n - 1].id)
+                    else if (text === "u") Store.undoRemove()
+                    else if (text === "r") Store.retryNow()
+                }
+
+                ColumnLayout {
                     anchors.fill: parent
-                    onClicked: root.page = modelData.id
+                    spacing: Theme.sp(10)
+
+                    // Escape leaves a field first; the next one closes the panel.
+                    Keys.onEscapePressed: event => {
+                        event.accepted = catcher.typing
+                        if (catcher.typing && !(body.current && body.current.back())) catcher.forceActiveFocus()
+                    }
+
+                    // Pages
+                    RowLayout {
+                        Layout.fillWidth: true
+                        spacing: 0
+                        Repeater {
+                            model: root.pages
+                            delegate: Item {
+                                id: tab
+                                required property var modelData
+                                required property int index
+                                readonly property bool chosen: root.page === modelData.id
+                                Layout.fillWidth: true
+                                implicitWidth: tabLabel.implicitWidth + Theme.sp(8)
+                                implicitHeight: Theme.sp(30)
+                                activeFocusOnTab: true
+                                Keys.onReturnPressed: root.go(modelData.id)
+                                Keys.onSpacePressed: root.go(modelData.id)
+                                Accessible.role: Accessible.PageTab
+                                Accessible.name: modelData.label
+                                Accessible.selected: chosen
+                                Rectangle {
+                                    anchors.fill: parent
+                                    radius: Theme.radius(height)
+                                    color: tabMouse.containsMouse || tab.activeFocus ? Theme.hover : "transparent"
+                                    border.width: tab.activeFocus ? 1 : 0
+                                    border.color: Theme.dim
+                                }
+                                Label {
+                                    id: tabLabel
+                                    anchors.centerIn: parent
+                                    text: tab.modelData.label
+                                    dim: !tab.chosen
+                                    font.bold: tab.chosen
+                                }
+                                Rectangle {
+                                    anchors { horizontalCenter: parent.horizontalCenter; bottom: parent.bottom }
+                                    width: tabLabel.implicitWidth
+                                    height: 2
+                                    color: Theme.fg
+                                    visible: tab.chosen
+                                }
+                                MouseArea {
+                                    id: tabMouse
+                                    anchors.fill: parent
+                                    hoverEnabled: true
+                                    cursorShape: Qt.PointingHandCursor
+                                    onClicked: root.go(tab.modelData.id)
+                                }
+                            }
+                        }
+                    }
+
+                    Loader {
+                        id: loader
+                        Layout.fillWidth: true
+                        Layout.fillHeight: true
+                        source: Qt.resolvedUrl("pages/" + root.page + ".qml")
+                        onLoaded: { item.panel = root; body.show() }
+                    }
+
+                    // Sync state, or what just happened
+                    RowLayout {
+                        Layout.fillWidth: true
+                        Layout.preferredHeight: Theme.sp(24)
+                        spacing: Theme.sp(8)
+                        Label {
+                            Layout.fillWidth: true
+                            readonly property bool trouble: Store.link === "offline" || Store.link === "unauthorized"
+                            dim: !Store.flash && !trouble
+                            font.pixelSize: Theme.font.bodySmall
+                            Accessible.role: Accessible.StatusBar
+                            text: Store.flash ? Store.flash
+                                : Store.link === "online" ? (Store.lastSyncAt ? "Synced " + Qt.formatTime(new Date(Store.lastSyncAt), "HH:mm") : "Syncing…")
+                                : Store.link === "offline" ? "Offline. Changes are kept here."
+                                : Store.link === "unauthorized" ? "Token refused"
+                                : Store.link === "setup" ? "Not connected to a server" : "Connecting…"
+                        }
+                        Action { visible: !!Store.undo; implicitHeight: Theme.sp(24); text: "Undo"; onClicked: Store.undoRemove() }
+                        Action { visible: !Store.flash && Store.link === "offline"; implicitHeight: Theme.sp(24); text: "Retry now"; onClicked: Store.retryNow() }
+                        Action { visible: !Store.flash && (Store.link === "setup" || Store.link === "unauthorized") && root.page !== "settings"; implicitHeight: Theme.sp(24); text: "Connect"; onClicked: root.go("settings") }
+                        Label {
+                            visible: !Store.flash && (Store.online || Store.link === "connecting")
+                            dim: true
+                            font.pixelSize: Theme.font.bodySmall
+                            text: body.current ? body.current.hint : ""
+                        }
+                    }
                 }
             }
-        }
 
-        Rectangle { Layout.fillWidth: true; Layout.preferredHeight: 1; color: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.1) }
-
-        // Page
-        Loader {
-            id: pageLoader
-            Layout.fillWidth: true
-            Layout.fillHeight: true
-            source: "pages/" + root.page + ".qml"
-            onLoaded: bindPage()
-            onSourceChanged: bindPage()
-
-            function bindPage() {
-                if (!item) return
-                item.store = root.store
-                item.fg = root.fg
-                item.mono = root.mono
-                item.popup = root
-            }
-        }
-
-        // Footer
-        RowLayout {
-            Layout.fillWidth: true
-            spacing: 6
-            Rectangle {
-                implicitWidth: 7; implicitHeight: 7; radius: 4
-                color: root.store && root.store.connected ? "#22c55e" : (root.store && root.store.lastError ? "#ef4444" : "#eab308")
-            }
-            Text {
-                Layout.fillWidth: true
-                textFormat: Text.PlainText
-                text: root.store ? (root.store.connected ? "Synced · " + root.store.deviceId.slice(0, 12) : (root.store.lastError || "Connecting…")) : ""
-                color: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.45)
-                font.family: root.mono
-                font.pixelSize: 10
-                elide: Text.ElideRight
-            }
-            Rectangle {
-                implicitWidth: 22; implicitHeight: 22; radius: 11
-                color: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.12)
-                Text { anchors.centerIn: parent; textFormat: Text.PlainText; text: "×"; color: root.fg; font.pixelSize: 13 }
-                MouseArea { anchors.fill: parent; onClicked: if (root.barRoot) root.barRoot.close() }
+            function turn(dx) {
+                const at = root.pages.findIndex(p => p.id === root.page)
+                const next = Math.max(0, Math.min(root.pages.length - 1, at + dx))
+                if (next !== at) root.go(root.pages[next].id)
             }
         }
     }

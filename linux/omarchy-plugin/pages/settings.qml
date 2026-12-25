@@ -1,72 +1,159 @@
-import Quickshell.Io
 import QtQuick
 import QtQuick.Layouts
+import "../components"
+import "../lib/cities.js" as Cities
+import ".."
 
-Item {
-    property var store
-    property color fg: "#e8e8e8"
-    property string mono: "monospace"
-    property var popup
-    property string updateStatus: ""
+Page {
+    id: page
+    property string target: ""
+    property bool changingCity: false
+    readonly property var place: Store.prayer ? Store.prayer.location : null
+    readonly property bool pro: !!Store.license && Store.license.tier === "pro"
 
-    ColumnLayout {
+    function open(what) { target = what || ""; if (what === "prayer") Qt.callLater(() => { scroll.contentY = Math.min(prayerTop.y, Math.max(0, scroll.contentHeight - scroll.height)); if (!place) city.forceActiveFocus() }) }
+    function step(dy) {
+        scroll.contentY = Math.max(0, Math.min(Math.max(0, scroll.contentHeight - scroll.height), scroll.contentY + dy * Theme.sp(48)))
+        return true
+    }
+    function savePlace(patch) {
+        const base = place || { method: "kemenag", hanafiAsr: false, ramadan: false, elevationMeters: 0 }
+        Store.setPrayer(Object.assign({}, base, patch))
+        changingCity = false
+        city.text = ""
+        page.panel.grabKeys()
+    }
+    function payLabel(option) {
+        return option.method === "qris" ? "Pay with QRIS" : option.method === "virtual_account" ? "Pay by bank transfer"
+            : option.method === "telegram" ? "Buy on Telegram" : "Pay from outside Indonesia"
+    }
+
+    Flickable {
+        id: scroll
         anchors.fill: parent
-        spacing: 9
+        clip: true
+        contentHeight: body.implicitHeight
+        boundsBehavior: Flickable.StopAtBounds
 
-        Text { text: "Settings"; color: fg; font.family: mono; font.pixelSize: 13; font.weight: Font.DemiBold }
+        ColumnLayout {
+            id: body
+            width: scroll.width
+            spacing: Theme.sp(8)
 
-        Repeater {
-            model: store ? [
-                { k: "Server", v: store.serverUrl },
-                { k: "Device", v: store.deviceId },
-                { k: "State", v: store.connected ? "Connected" : (store.lastError || "offline") },
-                { k: "Token", v: store.token ? "loaded from ~/.config/panel/token" : "missing — create it" }
-            ] : []
-            delegate: RowLayout {
-                required property var modelData
+            Heading { text: "Server" }
+            Field { id: address; Layout.fillWidth: true; placeholderText: "Server address, http://100.x.y.z:8787"; text: Store.serverUrl; onAccepted: connect.clicked() }
+            RowLayout {
                 Layout.fillWidth: true
-                Text { text: modelData.k; color: Qt.rgba(fg.r, fg.g, fg.b, 0.5); font.family: mono; font.pixelSize: 10 }
-                Item { Layout.fillWidth: true }
-                Text { text: modelData.v; color: Qt.rgba(fg.r, fg.g, fg.b, 0.85); font.family: mono; font.pixelSize: 10; elide: Text.ElideMiddle; Layout.maximumWidth: 230 }
+                spacing: Theme.sp(6)
+                Field { id: secret; Layout.fillWidth: true; password: true; placeholderText: Store.token ? "Token saved. Type to replace it" : "Token"; onAccepted: connect.clicked() }
+                Action {
+                    id: connect
+                    text: "Connect"
+                    onClicked: if (Store.connectTo(address.text, secret.text.trim())) { secret.text = ""; page.panel.grabKeys() }
+                }
             }
-        }
-
-        Text {
-            Layout.fillWidth: true
-            text: "Set the server in ~/.config/panel/config.json {\"server\":\"http://<tailscale-ip>:8787\"} and the bearer token in ~/.config/panel/token, then restart the shell (omarchy-restart-shell)."
-            color: Qt.rgba(fg.r, fg.g, fg.b, 0.45)
-            font.family: mono; font.pixelSize: 9; wrapMode: Text.Wrap
-        }
-
-        RowLayout {
-            spacing: 8
-            Rectangle {
-                width: 110; height: 28; radius: 8
-                color: Qt.rgba(fg.r, fg.g, fg.b, 0.16)
-                Text { anchors.centerIn: parent; text: "Send test notice"; color: fg; font.family: mono; font.pixelSize: 10 }
-                MouseArea { anchors.fill: parent; onClicked: if (store) store.pushNotice("info", "Panel test", "Hello from Omarchy") }
+            Label {
+                Layout.fillWidth: true
+                dim: Store.link !== "unauthorized"
+                color: Store.link === "unauthorized" ? Theme.alert : Theme.dim
+                wrapMode: Text.Wrap
+                text: Store.link === "online" ? "Connected as " + Store.deviceId
+                    : Store.link === "unauthorized" ? "The server refused this token. Enter the one it was set up with."
+                    : Store.link === "setup" ? "Enter the token from your server setup to sync."
+                    : Store.link === "offline" ? "Cannot reach the server. Check the address and that Tailscale is connected."
+                    : "Connecting…"
             }
-            Rectangle {
-                width: 110; height: 28; radius: 8
-                color: Qt.rgba(fg.r, fg.g, fg.b, 0.1)
-                Text { anchors.centerIn: parent; text: "Check updates"; color: fg; font.family: mono; font.pixelSize: 10 }
-                MouseArea {
-                    anchors.fill: parent
-                    onClicked: {
-                        updateProc.command = ["sh", "-c", "\"$HOME/.local/bin/panel-update\" 2>&1 | tail -1"]
-                        updateProc.running = true
+
+            Rule { Layout.fillWidth: true; Layout.topMargin: Theme.sp(6) }
+            Heading { text: "Bar style" }
+            Segments {
+                value: Store.barStyle
+                options: [{ value: "classic", label: "Classic" }, { value: "glass", label: "Glass" }, { value: "pill", label: "Pill" }, { value: "minimal", label: "Minimal" }]
+                onChanged: value => Store.setConfig({ style: value })
+            }
+            Label { Layout.fillWidth: true; dim: true; text: "Colors follow your Omarchy theme."; font.pixelSize: Theme.font.bodySmall }
+
+            Rule { id: prayerTop; Layout.fillWidth: true; Layout.topMargin: Theme.sp(6) }
+            Heading { text: "Prayer times" }
+            RowLayout {
+                Layout.fillWidth: true
+                visible: !!page.place && !page.changingCity
+                Label { Layout.fillWidth: true; text: page.place ? page.place.city || page.place.latitude + ", " + page.place.longitude : "" }
+                Action { text: "Change city"; onClicked: { page.changingCity = true; city.forceActiveFocus() } }
+                Action { text: "Turn off"; onClicked: Store.setPrayer(null) }
+            }
+            Field {
+                id: city
+                Layout.fillWidth: true
+                visible: !page.place || page.changingCity
+                enabled: Store.online
+                placeholderText: Store.online ? "City, or latitude, longitude" : "Connect to the server to set a location"
+                onAccepted: if (matches.model.length > 0) page.savePlace(matches.model[0])
+            }
+            Repeater {
+                id: matches
+                model: city.visible ? Cities.search(city.text, Store.localZone) : []
+                delegate: ListRow {
+                    id: match
+                    required property var modelData
+                    Layout.fillWidth: true
+                    implicitHeight: Theme.sp(30)
+                    name: "Use " + modelData.city
+                    onClicked: page.savePlace(modelData)
+                    RowLayout {
+                        anchors.fill: parent
+                        Label { Layout.fillWidth: true; text: match.modelData.city }
+                        Label { dim: true; text: match.modelData.timezone }
                     }
                 }
             }
-        }
-        Text { text: updateStatus; color: Qt.rgba(fg.r, fg.g, fg.b, 0.6); font.family: mono; font.pixelSize: 9; wrapMode: Text.Wrap; Layout.fillWidth: true }
-        Item { Layout.fillHeight: true }
-    }
+            Label { visible: city.visible && city.text.trim() !== "" && matches.count === 0; dim: true; Layout.fillWidth: true; wrapMode: Text.Wrap; text: "City not listed. Enter its latitude, longitude instead." }
+            Segments {
+                visible: !!page.place
+                value: page.place ? page.place.method : ""
+                options: [{ value: "kemenag", label: "Kemenag" }, { value: "mwl", label: "MWL" }, { value: "isna", label: "ISNA" }, { value: "umm_al_qura", label: "Umm al-Qura" }]
+                onChanged: value => page.savePlace({ method: value })
+            }
+            SwitchRow { Layout.fillWidth: true; visible: !!page.place; label: "Later Asr (Hanafi)"; checked: !!page.place && !!page.place.hanafiAsr; onToggled: page.savePlace({ hanafiAsr: !page.place.hanafiAsr }) }
+            SwitchRow { Layout.fillWidth: true; visible: !!page.place && page.place.method === "umm_al_qura"; label: "Ramadan Isha"; detail: "120 minutes after Maghrib instead of 90"; checked: !!page.place && !!page.place.ramadan; onToggled: page.savePlace({ ramadan: !page.place.ramadan }) }
 
-    Process {
-        id: updateProc
-        stdout: StdioCollector {
-            onStreamFinished: updateStatus = text.trim()
+            Rule { Layout.fillWidth: true; Layout.topMargin: Theme.sp(6) }
+            Heading { text: "Sharing" }
+            SwitchRow { Layout.fillWidth: true; label: "Keep clipboard history"; detail: "Copied text goes to your server and devices"; checked: Store.captureClips; onToggled: Store.setConfig({ captureClips: !Store.captureClips }) }
+            SwitchRow { Layout.fillWidth: true; label: "Share now playing"; detail: "Shows this machine's track on your other devices"; checked: Store.shareMedia; onToggled: Store.setConfig({ shareMedia: !Store.shareMedia }) }
+            SwitchRow { Layout.fillWidth: true; label: "Look up synced lyrics"; detail: "Sends track title and artist to lrclib.net"; checked: Store.onlineLyrics; onToggled: Store.setConfig({ onlineLyrics: !Store.onlineLyrics }) }
+
+            Rule { Layout.fillWidth: true; Layout.topMargin: Theme.sp(6) }
+            Heading { text: "Plan" }
+            Label { visible: !Store.license; dim: true; text: "Your plan loads once the server is reachable." }
+            Label {
+                Layout.fillWidth: true
+                visible: !!Store.license
+                wrapMode: Text.Wrap
+                text: !Store.license ? "" : page.pro ? "Pro, with " + Store.license.clipboardLimit + " snippets of history."
+                    : "Free, with sync on every device and " + Store.license.clipboardLimit + " snippets. Pro keeps 2000."
+            }
+            Flow {
+                Layout.fillWidth: true
+                visible: !!Store.license && !page.pro && Store.checkout.length > 0
+                spacing: Theme.sp(6)
+                Repeater {
+                    model: Store.checkout
+                    delegate: Action {
+                        required property var modelData
+                        text: page.payLabel(modelData)
+                        tooltipText: modelData.provider === "piti.id" ? "Opens piti.id" : modelData.provider === "telegram" ? "Opens t.me" : "Opens the checkout page"
+                        onClicked: Store.openUrl(modelData.url)
+                    }
+                }
+            }
+
+            Rule { Layout.fillWidth: true; Layout.topMargin: Theme.sp(6) }
+            RowLayout {
+                Layout.fillWidth: true
+                Label { Layout.fillWidth: true; dim: true; text: Store.updateNote || "Updates install once a day"; wrapMode: Text.Wrap }
+                Action { text: "Check for updates"; enabled: !Store.updating; onClicked: Store.checkUpdates() }
+            }
         }
     }
 }

@@ -2,16 +2,18 @@
   "schemaVersion": 1,
   "id": "morizkay.panel",
   "name": "Panel",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "author": "morizkay",
-  "description": "Living panel for the Omarchy bar: now playing, tasks, focus, usage, this machine, server monitor, shelf.",
-  "kinds": ["bar-widget"],
+  "description": "Focus timer, tasks, notes, clipboard, phone drop, prayer times, lyrics and server alerts in the bar, synced with your Mac.",
+  "kinds": [
+    "bar-widget"
+  ],
   "entryPoints": {
     "barWidget": "Bar.qml"
   },
   "barWidget": {
     "displayName": "Panel",
-    "description": "Living panel for the Omarchy bar: now playing, tasks, focus, usage, this machine, server monitor, shelf.",
+    "description": "Focus timer, tasks, notes, clipboard, phone drop, prayer times, lyrics and server alerts in the bar, synced with your Mac.",
     "category": "Tools",
     "allowMultiple": false,
     "defaultSection": "right"

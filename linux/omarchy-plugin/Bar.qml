@@ -1,98 +1,117 @@
 import QtQuick
-import QtQuick.Layouts
+import qs.Commons
+import qs.Commons as Commons
+import qs.Ui
+import "components"
+import "lib/format.js" as Format
+import "."
 
-Item {
+// The widget shows one thing at a time, the one that matters most now:
+// a running timer, an alert, a prayer about to start, then what is playing.
+BarWidget {
     id: root
+    moduleName: "morizkay.panel"
 
-    // Injected by omarchy-shell
-    property var bar
-    property string moduleName
-    property var settings
     property bool popupOpen: false
+    readonly property bool opened: popupOpen
+    readonly property bool popoutSwitchClosing: popup.popoutSwitchClosing
 
+    function open() { popupOpen = true }
     function close() { popupOpen = false }
-
-    readonly property color fg: bar ? bar.foreground : "#e6e6e6"
-    readonly property color bg: bar ? bar.background : "#1b1b1f"
-
-    implicitWidth: pill.implicitWidth
-    implicitHeight: bar ? bar.barSize : 26
-
-    Store {
-        id: storeObj
+    function closeForPopoutSwitch() { popup.popoutSwitchClosing = true; popupOpen = false }
+    function togglePanel() { popupOpen = !popupOpen }
+    function show(page) {
+        if (popup.pages.some(p => p.id === page)) popup.go(page)
+        popupOpen = true
     }
 
-    Rectangle {
-        id: pill
-        anchors.centerIn: parent
-        implicitHeight: Math.min(root.height - 4, 24)
-        implicitWidth: Math.max(24, row.implicitWidth + 16)
-        height: implicitHeight
-        width: implicitWidth
-        radius: height / 2
-        color: {
-            const c = root.bg
-            return (c && c.a !== undefined && c.a > 0.2) ? Qt.rgba(c.r, c.g, c.b, 0.85) : Qt.rgba(1, 1, 1, 0.08)
-        }
-        border.width: 1
-        border.color: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.14)
+    readonly property real prayerLeft: Store.nextPrayer ? Store.nextPrayer.at - Store.minute : Infinity
+    readonly property string live: Store.focusActive ? "focus"
+        : Store.alerting || Store.warning ? "alert"
+        : prayerLeft <= 15 * 60000 ? "prayer"
+        : Store.playing && Store.trackTitle ? "music" : ""
+    readonly property string glyph: live === "focus" ? (Store.focusRunning ? (Store.focus.mode === "focus" ? "\u{f051b}" : "\u{f06ca}") : "\u{f03e4}")
+        : live === "alert" ? "\u{f05d6}" : live === "prayer" ? "\u{f1827}" : live === "music" ? "\u{f0387}" : "\u{f0a1d}"
+    readonly property string words: live === "focus" ? Format.clock(Store.focusSeconds)
+        : live === "alert" ? Store.unseen.length + (Store.unseen.length === 1 ? " alert" : " alerts")
+        : live === "prayer" ? Format.prayerName(Store.nextPrayer.name) + " " + Format.until(prayerLeft)
+        : live === "music" && Store.barStyle !== "minimal" ? Store.trackTitle : ""
 
-        RowLayout {
-            id: row
-            anchors.centerIn: parent
-            spacing: 5
+    readonly property string style: Store.barStyle
+    readonly property bool capsule: style === "pill" || style === "glass"
+    readonly property color ink: Store.alerting && live === "alert" ? Commons.Color.urgent : bar ? bar.barForeground : Commons.Color.foreground
+    readonly property bool wordy: words !== "" && !vertical
 
-            Rectangle {
-                implicitWidth: 7
-                implicitHeight: 7
-                radius: 4
-                color: {
-                    const s = storeObj
-                    if (s.unseenCount > 0) {
-                        const n = s.notices.length > 0 ? s.notices[0] : null
-                        return (n && n.level === "alert") ? "#ef4444" : "#f59e0b"
-                    }
-                    if (s.focusRunning) return root.fg
-                    if (s.nowStatus === "Playing") return root.fg
-                    return Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.35)
-                }
-            }
+    implicitWidth: vertical ? barSize : content.implicitWidth + Style.space(capsule ? 20 : 14)
+    implicitHeight: vertical ? Style.bar.iconSlot : barSize
 
-            Text {
-                textFormat: Text.PlainText
-                visible: storeObj.focusRunning || storeObj.nowStatus === "Playing"
-                text: storeObj.focusRunning
-                    ? (Math.floor(storeObj.focusRemaining / 60) + ":" + String(storeObj.focusRemaining % 60).padStart(2, "0"))
-                    : (storeObj.nowTitle || "Now Playing")
-                color: root.fg
-                font.family: root.bar ? root.bar.fontFamily : "monospace"
-                font.pixelSize: 11
-                font.weight: Font.Medium
-                elide: Text.ElideRight
-                Layout.maximumWidth: 150
-            }
-        }
-    }
-
-    MouseArea {
+    WidgetButton {
+        id: button
         anchors.fill: parent
-        acceptedButtons: Qt.LeftButton | Qt.RightButton
-        onClicked: function(mouse) {
-            if (mouse.button === Qt.LeftButton) {
-                root.popupOpen = !root.popupOpen
-                if (root.popupOpen) storeObj.markNoticesSeen()
-            } else {
-                storeObj.syncNow()
+        bar: root.bar
+        labelVisible: false
+        hasVisualContent: true
+        fixedWidth: root.width
+        tooltipText: Store.focusActive ? Format.modeLabel(Store.focus.mode) + (Store.focusRunning ? ", right-click to pause" : " paused, right-click to resume")
+            : root.live === "alert" ? Format.oneLine(Store.unseen[0].title).replace(/[<>&]/g, "")
+            : "Panel, right-click to start focus"
+        onPressed: mouseButton => {
+            if (mouseButton === Qt.RightButton) Store.toggleFocus()
+            else root.togglePanel()
+        }
+
+        Rectangle {
+            visible: root.capsule
+            anchors.fill: parent
+            anchors.margins: Style.space(3)
+            radius: height / 2
+            color: Util.alpha(root.ink, root.style === "pill" ? 0.18 : 0.07)
+            border.width: root.style === "glass" ? 1 : 0
+            border.color: Util.alpha(root.ink, 0.22)
+        }
+
+        Row {
+            id: content
+            anchors.centerIn: parent
+            spacing: Style.space(6)
+            Text {
+                anchors.verticalCenter: parent.verticalCenter
+                textFormat: Text.PlainText
+                text: root.glyph
+                color: root.ink
+                font.family: button.fontFamily
+                font.pixelSize: Style.bar.iconFont
+            }
+            Text {
+                anchors.verticalCenter: parent.verticalCenter
+                visible: root.wordy
+                textFormat: Text.PlainText
+                text: root.words
+                color: root.ink
+                font.family: button.fontFamily
+                font.pixelSize: Style.font.body
+                font.features: ({ "tnum": 1 })
+                elide: Text.ElideRight
+                width: Math.min(implicitWidth, Style.space(160))
             }
         }
-        hoverEnabled: true
-        onEntered: if (root.bar && root.bar.showTooltip) root.bar.showTooltip(root, "Panel — click to open")
-        onExited: if (root.bar && root.bar.hideTooltip) root.bar.hideTooltip(root)
+    }
+
+    // omarchy-shell morizkay.panel toggle | show <page> | focus | sync
+    ShellIpc {
+        target: "morizkay.panel"
+        function toggle(): void { root.togglePanel() }
+        function show(page: string): void { root.show(page) }
+        function hide(): void { root.close() }
+        function focus(): void { Store.toggleFocus() }
+        function sync(): void { Store.retryNow() }
     }
 
     PanelPopup {
         id: popup
-        store: storeObj
-        barRoot: root
+        anchorItem: button
+        bar: root.bar
+        owner: root
+        open: root.popupOpen
     }
 }
