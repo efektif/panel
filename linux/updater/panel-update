@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Checks the panel server's release manifest, verifies the Omarchy plugin tarball
-# (sha256 + Ed25519 signature), and replaces ~/.config/omarchy/plugins/panel.
+# (sha256 + Ed25519 signature), and replaces ~/.config/omarchy/plugins/morizkay.panel.
 # Usage: panel-update [--quiet] [--check]
 set -euo pipefail
 QUIET=0; CHECK_ONLY=0
@@ -10,7 +10,7 @@ done
 say() { [ "$QUIET" = 1 ] || echo "$@"; }
 
 CONF_DIR="$HOME/.config/panel"
-PLUGIN_DIR="$HOME/.config/omarchy/plugins/panel"
+PLUGIN_DIR="$HOME/.config/omarchy/plugins/morizkay.panel"
 TOKEN=$(cat "$CONF_DIR/token" 2>/dev/null || true)
 SERVER=$(sed -n 's/.*"server"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$CONF_DIR/config.json" 2>/dev/null | head -1)
 SERVER="${PANEL_SERVER:-$SERVER}"
@@ -18,7 +18,7 @@ PUBKEY="$CONF_DIR/update-pubkey.pem"
 [ -n "$SERVER" ] && [ -n "$TOKEN" ] || { echo "panel-update: missing server or token in ~/.config/panel"; exit 1; }
 [ -f "$PUBKEY" ] || { echo "panel-update: missing $PUBKEY (copy the release public key)"; exit 1; }
 
-TMP=$(mktemp -d -t panel-update)
+TMP=$(mktemp -d -t panel-update.XXXXXX)
 trap 'rm -rf "$TMP"' EXIT
 HDR="$TMP/hdr"
 printf 'Authorization: Bearer %s\n' "$TOKEN" > "$HDR"
@@ -44,7 +44,7 @@ SIG=$(echo "$read_py" | sed -n 4p)
 
 INSTALLED=$(python3 - <<'PY'
 import json, os
-p = os.path.expanduser("~/.config/omarchy/plugins/panel/manifest.json")
+p = os.path.expanduser("~/.config/omarchy/plugins/morizkay.panel/manifest.json")
 try: print(json.load(open(p)).get("version", "0"))
 except Exception: print("0")
 PY
@@ -69,8 +69,8 @@ openssl pkeyutl -verify -pubin -inkey "$PUBKEY" -rawin -in "$TMP/artifact.tar.gz
 
 mkdir -p "$TMP/unpack"
 tar -xzf "$TMP/artifact.tar.gz" -C "$TMP/unpack"
-NEWDIR=$(find "$TMP/unpack" -maxdepth 1 -mindepth 1 -type d | head -1)
-[ -n "$NEWDIR" ] || NEWDIR="$TMP/unpack"
+NEWDIR=$(dirname "$(find "$TMP/unpack" -maxdepth 2 -name manifest.json | head -1)")
+[ -f "$NEWDIR/manifest.json" ] || { echo "panel-update: the archive holds no plugin"; exit 1; }
 mkdir -p "$(dirname "$PLUGIN_DIR")"
 rm -rf "$PLUGIN_DIR.new"
 cp -r "$NEWDIR" "$PLUGIN_DIR.new"

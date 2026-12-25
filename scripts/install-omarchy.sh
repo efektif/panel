@@ -7,6 +7,9 @@ PLUGIN_ID="morizkay.panel"
 PLUGIN_DIR="$HOME/.config/omarchy/plugins/$PLUGIN_ID"
 CONF_DIR="$HOME/.config/panel"
 
+# A running shell keeps the old Store in memory, so an upgrade restarts it.
+UPGRADE=0; [ -f "$PLUGIN_DIR/manifest.json" ] && UPGRADE=1
+
 mkdir -p "$PLUGIN_DIR" "$CONF_DIR" "$HOME/.local/share/panel" "$HOME/.local/bin"
 rm -rf "$PLUGIN_DIR"/*
 cp -r "$ROOT/linux/omarchy-plugin/." "$PLUGIN_DIR/"
@@ -46,6 +49,7 @@ fi
 if command -v omarchy-shell >/dev/null; then
   omarchy-shell shell rescanPlugins 2>/dev/null || true
   omarchy plugin enable "$PLUGIN_ID" 2>/dev/null || true
+  if [ "$UPGRADE" = 1 ] && command -v omarchy-restart-shell >/dev/null; then omarchy-restart-shell >/dev/null 2>&1 || true; fi
   echo "Rescanned plugins. Add '$PLUGIN_ID' to your bar with: omarchy bar put $PLUGIN_ID --section right"
 else
   echo "omarchy-shell not found yet. After installation run: omarchy-shell shell rescanPlugins"
