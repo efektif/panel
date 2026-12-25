@@ -205,6 +205,68 @@ struct Rows<Content: View>: View {
     }
 }
 
+/// One line in, one task or note out. Return saves and stays for the next one.
+struct CaptureBar: View {
+    @ObservedObject var model: PanelModel
+    var choosable = true
+    @FocusState private var focused: Bool
+
+    var body: some View {
+        let task = model.capturing == "task"
+        HStack(spacing: 6) {
+            if choosable {
+                Segments(options: [(value: "task", label: "Task"), (value: "note", label: "Note")], chosen: model.captureKind) { model.captureKind = $0 }
+            }
+            TextField(task ? "New task" : "New note", text: $model.captureText, prompt: prompt(!task ? "Add a note" : choosable ? "Add a task" : "Add a task, end with ! for high priority"))
+                .textFieldStyle(FieldStyle()).focused($focused).onSubmit { model.saveCapture() }
+            PanelButton("Save") { model.saveCapture() }
+                .disabled(model.captureText.trimmingCharacters(in: .whitespaces).isEmpty)
+                .accessibilityLabel(task ? "Save task" : "Save note")
+        }
+        .onAppear { moveFocus() }
+        .onDisappear { model.captureFocused = false }
+        .onChange(of: focused) { _, now in model.captureFocused = now }
+        .onChange(of: model.wantsField) { moveFocus() }
+    }
+
+    private func moveFocus() {
+        guard model.wantsField == .capture else { return }
+        model.wantsField = nil
+        // The field may only just be appearing.
+        DispatchQueue.main.async { focused = true }
+    }
+}
+
+/// Said of a new task or note only while the server cannot be reached.
+struct Queued: View {
+    let record: SyncRecord
+    @ObservedObject var sync: SyncManager
+    var body: some View {
+        if sync.link != .online && sync.waiting.contains(record.id) {
+            Text(Workspace.keptHere).font(.small11).foregroundStyle(Ink.dim)
+        }
+    }
+}
+
+/// How long to mute for.
+struct MuteChoice: View {
+    @ObservedObject var model: PanelModel
+    let rule: String
+
+    var body: some View {
+        HStack(spacing: 6) {
+            PanelButton("Mute for 30 minutes") { mute(1800) }.keyboardShortcut(.defaultAction)
+            PanelButton("Mute for 2 hours") { mute(7200) }
+            PanelButton("Cancel") { model.muting = nil }
+        }
+    }
+
+    private func mute(_ seconds: Int) {
+        model.workspace.mute(rule, seconds: seconds)
+        model.muting = nil
+    }
+}
+
 struct TwoLines: View {
     let title: String
     let detail: String

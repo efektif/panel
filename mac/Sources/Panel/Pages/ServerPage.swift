@@ -10,14 +10,14 @@ struct ServerPage: View {
                 Segments(model.serverSection) { model.serverSection = $0 }
                 Spacer()
                 if model.serverSection == .server, let at = model.sync.serverStateAt {
-                    Text(model.sync.link == .online ? (model.sync.serverState["hostname"] as? String ?? "") : "As of \(at.formatted(date: .omitted, time: .shortened))")
+                    Text(model.sync.link == .online ? (model.sync.serverState["hostname"] as? String ?? "") : "Offline. Last seen \(at.formatted(date: .omitted, time: .shortened))")
                         .font(.body13).foregroundStyle(Ink.dim).lineLimit(1)
                 }
             }
             ScrollView {
                 VStack(alignment: .leading, spacing: 10) {
                     switch model.serverSection {
-                    case .server: ServerView(sync: model.sync, now: model.now)
+                    case .server: ServerView(model: model, sync: model.sync, now: model.now)
                     case .mac: ThisMacView()
                     case .usage: UsageView(sync: model.sync)
                     }
@@ -30,6 +30,7 @@ struct ServerPage: View {
 }
 
 private struct ServerView: View {
+    @ObservedObject var model: PanelModel
     @ObservedObject var sync: SyncManager
     let now: Int64
 
@@ -42,20 +43,47 @@ private struct ServerView: View {
             readings.opacity(sync.link == .online ? 1 : 0.75)
         }
 
-        SectionTitle("Alerts").padding(.top, 4)
+        services
+
+        HStack {
+            SectionTitle("Alerts")
+            Spacer()
+            if sync.canMute && !model.mutedAll && model.muting != "all" { PanelButton("Mute all") { model.muting = "all" } }
+        }
+        .padding(.top, 4)
+        if model.muting == "all" { MuteChoice(model: model, rule: "all") }
+        ForEach(sync.snoozes.active(at: now)) { snooze in
+            HStack {
+                Text("\(Snooze.label(snooze.rule)) muted until \(clock(snooze.until))").font(.body13).foregroundStyle(Ink.text).monospacedDigit()
+                Spacer()
+                if sync.link == .online {
+                    PanelButton("Unmute") { model.workspace.unmute(snooze.rule) }.accessibilityLabel("Unmute \(Snooze.label(snooze.rule))")
+                }
+            }
+        }
+        let offers = sync.canMute ? sync.snoozes.offers(for: Array(sync.notices.prefix(5)), at: now) : []
         if sync.notices.isEmpty { Text("No alerts.").font(.body13).foregroundStyle(Ink.dim) }
         ForEach(sync.notices.prefix(5)) { notice in
-            let raised = notice.level != "info"
-            VStack(alignment: .leading, spacing: 1) {
-                HStack(spacing: 6) {
-                    if raised { Image(systemName: "exclamationmark.circle").foregroundStyle(Ink.level(notice.level)) }
-                    Text(notice.title).font(raised ? .strong13 : .body13).foregroundStyle(Ink.text)
-                    Spacer()
-                    Text(Format.ago(notice.createdAt, now: now)).font(.small11).foregroundStyle(Ink.dim)
+            let raised = notice.level != "info" && !sync.snoozes.mutes(notice.rule, at: now)
+            let rule = offers.contains(notice.id) ? notice.rule : nil
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(alignment: .top, spacing: 6) {
+                    VStack(alignment: .leading, spacing: 1) {
+                        HStack(spacing: 6) {
+                            if raised { Image(systemName: "exclamationmark.circle").foregroundStyle(Ink.level(notice.level)) }
+                            Text(notice.title).font(raised ? .strong13 : .body13).foregroundStyle(Ink.text)
+                            Spacer()
+                            Text(Format.ago(notice.createdAt, now: now)).font(.small11).foregroundStyle(Ink.dim)
+                        }
+                        if !notice.body.isEmpty { Text(notice.body).font(.body13).foregroundStyle(Ink.dim).lineLimit(3) }
+                    }
+                    .accessibilityElement(children: .combine)
+                    if let rule, model.muting != rule {
+                        PanelButton("Mute") { model.muting = rule }.accessibilityLabel("Mute \(Snooze.label(rule))")
+                    }
                 }
-                if !notice.body.isEmpty { Text(notice.body).font(.body13).foregroundStyle(Ink.dim).lineLimit(3) }
+                if let rule, model.muting == rule { MuteChoice(model: model, rule: rule) }
             }
-            .accessibilityElement(children: .combine)
         }
 
         let processes = (sync.serverState["topProcesses"] as? [[String: Any]] ?? []).prefix(5)
@@ -69,6 +97,34 @@ private struct ServerView: View {
         if !sources.isEmpty {
             SectionTitle("Connections by address").padding(.top, 4)
             ForEach(sources, id: \.name) { Figure(label: $0.name, value: "\($0.value)") }
+        }
+    }
+
+    private func clock(_ ms: Int64) -> String {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "HH:mm"
+        return f.string(from: Date(timeIntervalSince1970: Double(ms) / 1000))
+    }
+
+    @ViewBuilder private var services: some View {
+        if !sync.services.isEmpty {
+            SectionTitle("Services").padding(.top, 4)
+            if sync.link != .online {
+                Text("The server is offline, so its services cannot be checked.").font(.body13).foregroundStyle(Ink.dim)
+            } else {
+                ForEach(sync.services) { service in
+                    let muted = sync.snoozes.mutes(service.rule, at: now)
+                    HStack(spacing: 8) {
+                        Text(service.name).font(.body13).foregroundStyle(Ink.text).lineLimit(1)
+                        Spacer(minLength: 8)
+                        if !service.detail.isEmpty { Text(service.detail).font(.small11).foregroundStyle(Ink.dim) }
+                        Text(service.word).font(service.down ? .strong13 : .body13)
+                            .foregroundStyle(!service.down ? Ink.dim : muted ? Ink.text : Ink.alert)
+                    }
+                    .accessibilityElement(children: .combine)
+                }
+            }
         }
     }
 

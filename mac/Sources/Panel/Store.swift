@@ -22,6 +22,7 @@ final class Store {
             deleted INTEGER NOT NULL, device_id TEXT NOT NULL, data TEXT NOT NULL, dirty INTEGER NOT NULL DEFAULT 1
         );
         CREATE INDEX IF NOT EXISTS records_kind ON records(kind);
+        CREATE TABLE IF NOT EXISTS captures (id TEXT PRIMARY KEY, captured_at INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS notices (
             id TEXT PRIMARY KEY, level TEXT NOT NULL, title TEXT NOT NULL, body TEXT NOT NULL,
@@ -135,6 +136,51 @@ final class Store {
                 sqlite3_finalize(stmt)
             }
         }
+    }
+
+    // MARK: captures
+
+    /// Captured here and not yet known to the server, oldest first.
+    func waitingCaptures() -> [(id: String, capturedAt: Int64)] {
+        queue.sync {
+            var stmt: OpaquePointer?
+            sqlite3_prepare_v2(db, "SELECT id, captured_at FROM captures ORDER BY captured_at", -1, &stmt, nil)
+            defer { sqlite3_finalize(stmt) }
+            var out: [(id: String, capturedAt: Int64)] = []
+            while sqlite3_step(stmt) == SQLITE_ROW { out.append((String(cString: sqlite3_column_text(stmt, 0)), sqlite3_column_int64(stmt, 1))) }
+            return out
+        }
+    }
+
+    func addCapture(_ r: SyncRecord) {
+        queue.sync {
+            // Together, so that a crash cannot leave one without the other.
+            exec("BEGIN")
+            storeLocked(r, dirty: true)
+            var stmt: OpaquePointer?
+            sqlite3_prepare_v2(db, "INSERT OR REPLACE INTO captures(id, captured_at) VALUES (?, ?)", -1, &stmt, nil)
+            sqlite3_bind_text(stmt, 1, r.id, -1, unsafeBitCast(-1, to: sqlite3_destructor_type.self))
+            sqlite3_bind_int64(stmt, 2, r.updatedAt)
+            sqlite3_step(stmt)
+            sqlite3_finalize(stmt)
+            exec("COMMIT")
+        }
+    }
+
+    func dropCapture(_ id: String) {
+        queue.sync {
+            var stmt: OpaquePointer?
+            sqlite3_prepare_v2(db, "DELETE FROM captures WHERE id=?", -1, &stmt, nil)
+            sqlite3_bind_text(stmt, 1, id, -1, unsafeBitCast(-1, to: sqlite3_destructor_type.self))
+            sqlite3_step(stmt)
+            sqlite3_finalize(stmt)
+        }
+    }
+
+    func record(id: String) -> SyncRecord? {
+        readRecords("SELECT id, kind, updated_at, deleted, device_id, data FROM records WHERE id=?") { stmt in
+            sqlite3_bind_text(stmt, 1, id, -1, unsafeBitCast(-1, to: sqlite3_destructor_type.self))
+        }.first
     }
 
     // MARK: meta

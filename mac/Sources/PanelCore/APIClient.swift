@@ -88,7 +88,25 @@ public final class APIClient {
         return Set(dict["rejected"] as? [String] ?? [])
     }
 
+    /// Asking again with the same ID returns the item instead of adding a second one.
+    public func capture(_ record: SyncRecord) async throws -> SyncRecord {
+        let dict = try await object(request("v1/capture", method: "POST", json: Capture.request(record)))
+        guard let saved = (dict["record"] as? [String: Any]).flatMap(SyncRecord.from) else { throw APIError.badReply }
+        return saved
+    }
+
     // MARK: monitor and usage
+
+    public func mute(_ rule: String, seconds: Int) async throws -> Snooze {
+        try await decode(Snooze.self, request("v1/alerts/snooze", method: "POST", json: ["rule": rule, "durationSeconds": seconds]))
+    }
+
+    public func unmute(_ rule: String) async throws { try await send(unmuteRequest(rule)) }
+
+    func unmuteRequest(_ rule: String) -> URLRequest {
+        let safe = rule.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? rule
+        return request("v1/alerts/snooze/\(safe)", method: "DELETE")
+    }
 
     public func notices() async throws -> [Notice] {
         let dict = try await object(request("api/notices"))

@@ -44,6 +44,10 @@ final class Workspace: ObservableObject {
         }
         sync.onEvent = { [weak self] type, state in self?.handle(type, state) }
         sync.onOnline = { [weak self] in Task { await self?.refresh() } }
+        sync.onCaptured = { [weak self] kind in
+            guard let self, self.flash == Self.keptHere else { return }
+            self.say(kind == "task" ? "Task added." : "Note added.")
+        }
         sync.onPoll = { [weak self] in Task { await self?.poll() } }
     }
 
@@ -59,6 +63,23 @@ final class Workspace: ObservableObject {
             self?.flash = ""
             self?.undo = nil
         }
+    }
+
+    static let keptHere = "Saved on this device"
+
+    /// False when there was nothing to save.
+    func capture(kind: String, _ text: String) -> Bool {
+        guard sync.capture(kind: kind, text) else { return false }
+        say(Self.keptHere)
+        return true
+    }
+
+    func mute(_ rule: String, seconds: Int) {
+        Task { if !(await sync.mute(rule, seconds: seconds)) { say("Could not mute alerts. Try again.") } }
+    }
+
+    func unmute(_ rule: String) {
+        Task { if !(await sync.unmute(rule)) { say("Could not unmute alerts. Try again.") } }
     }
 
     func refresh() async {

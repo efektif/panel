@@ -110,4 +110,75 @@ final class PanelCoreTests: XCTestCase {
         let body = String(decoding: APIClient.multipart(boundary: "b", name: "a\"\r\nX: y", contents: Data("hi".utf8)), as: UTF8.self)
         XCTAssertTrue(body.contains("filename=\"a___X: y\"") || body.contains("filename=\"a__X: y\""))
     }
+
+    func testCapturedLineBecomesATaskOrANote() throws {
+        XCTAssertNil(Capture.parse(kind: "task", "  "))
+        let task = try XCTUnwrap(Capture.parse(kind: "task", " Pay rent! "))
+        XCTAssertEqual(task["title"] as? String, "Pay rent")
+        XCTAssertEqual(task["priority"] as? String, "high")
+        XCTAssertEqual(Capture.parse(kind: "task", "!")?["title"] as? String, "!")
+        XCTAssertEqual(Capture.parse(kind: "note", "Look!")?["title"] as? String, "Look!")
+        let body = Capture.request(SyncRecord(id: "a", kind: "task", updatedAt: 1, deleted: false, deviceId: "me", data: task))
+        // The server refuses fields it does not know.
+        XCTAssertEqual(Set(body.keys), ["id", "kind", "title", "pinned"])
+    }
+
+    func testCaptureReplyNeverLosesWhatWasChangedHereMeanwhile() {
+        func rec(_ at: Int64, _ device: String, _ data: [String: Any], deleted: Bool = false) -> SyncRecord {
+            SyncRecord(id: "t", kind: "task", updatedAt: at, deleted: deleted, deviceId: device, data: data)
+        }
+        let reply = rec(900, "panel-server", ["title": "Call", "done": false])
+        func settle(_ local: SyncRecord?, _ reply: SyncRecord) -> (record: SyncRecord, dirty: Bool) {
+            Capture.settle(local: local, capturedAt: 100, reply: reply, deviceId: "me")
+        }
+        let plain = settle(rec(100, "me", ["title": "Call", "priority": "normal"]), reply)
+        XCTAssertEqual(plain.record, reply)
+        XCTAssertFalse(plain.dirty)
+        // Completed while the request was on its way, on a clock behind the server's.
+        let done = settle(rec(150, "me", ["title": "Call", "done": true]), reply)
+        XCTAssertTrue(done.dirty && done.record.flag("done"))
+        XCTAssertEqual(done.record.updatedAt, 901)
+        let gone = settle(rec(150, "me", [:], deleted: true), reply)
+        XCTAssertTrue(gone.dirty && gone.record.deleted)
+        // The capture route has no priority, so that follows on top of what the server holds.
+        let high = settle(rec(100, "me", ["title": "Call", "priority": "high"]), rec(900, "panel-server", ["title": "Call Ana"]))
+        XCTAssertTrue(high.dirty)
+        XCTAssertEqual(high.record.text("title"), "Call Ana")
+        XCTAssertEqual(high.record.text("priority"), "high")
+        XCTAssertFalse(settle(rec(100, "me", ["priority": "high"]), rec(900, "panel-server", [:], deleted: true)).dirty)
+    }
+
+    func testMutesCoverGeneratedAlertsUntilTheirDeadline() {
+        let all = Snooze.list([["rule": "all", "until": 2000]]), ssh = [Snooze(rule: "ssh-fail-burst", until: 2000)]
+        XCTAssertTrue(all.mutes("high-cpu", at: 1999))
+        XCTAssertFalse(all.mutes("high-cpu", at: 2000))
+        XCTAssertFalse(ssh.mutes("high-cpu", at: 0))
+        XCTAssertTrue(all.mutes("systemd:caddy.service", at: 0))
+        // Posted by hand or by a script: these keep arriving.
+        XCTAssertFalse(all.mutes(nil, at: 0))
+        XCTAssertFalse(all.mutes("fail2ban", at: 0))
+        XCTAssertEqual((ssh + [Snooze(rule: "disk-full", until: 5)] + all).active(at: 10).map(\.rule), ["all", "ssh-fail-burst"])
+        XCTAssertEqual(Snooze.label("systemd:caddy.service"), "caddy alerts")
+        func notice(_ id: String, _ rule: String?) -> Notice { Notice(id: id, level: "warn", title: "", body: "", rule: rule, createdAt: 0) }
+        XCTAssertEqual(ssh.offers(for: [notice("3", "high-cpu"), notice("2", "high-cpu"), notice("1", "ssh-fail-burst"), notice("0", nil)], at: 0), ["3"])
+    }
+
+    func testServicesThatAreDownComeFirst() {
+        let rows = ServiceHealth.list([
+            ["name": "caddy.service", "state": "active", "checked_at": 1], ["name": "db.service", "state": "failed"],
+            ["name": "x.timer", "state": "unknown"], ["name": "w.service", "state": "inactive"],
+        ])
+        XCTAssertEqual(rows.map(\.name), ["db", "w", "caddy", "x.timer"])
+        XCTAssertEqual(rows.map(\.word), ["Service down", "Service down", "Running", "Could not check"])
+        XCTAssertEqual(ServiceHealth.downLabel(rows), "2 services down")
+        XCTAssertEqual(ServiceHealth.downLabel(Array(rows.dropFirst())), "Service down: w")
+        XCTAssertTrue(ServiceHealth.list(nil).isEmpty)
+    }
+
+    func testUnmuteEncodesTheRule() throws {
+        let api = try XCTUnwrap(APIClient(server: "http://100.64.0.1:8787", token: "t"))
+        let req = api.unmuteRequest("systemd:a@b.service")
+        XCTAssertEqual(req.httpMethod, "DELETE")
+        XCTAssertEqual(req.url?.absoluteString, "http://100.64.0.1:8787/v1/alerts/snooze/systemd%3Aa%40b%2Eservice")
+    }
 }

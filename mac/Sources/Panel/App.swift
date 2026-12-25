@@ -74,6 +74,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             item.target = self
         }
         add("Open Panel", #selector(openPanel), "p", [.control, .option])
+        add("Add Task or Note…", #selector(capture))
         add("Start or Pause Focus", #selector(toggleFocus))
         menu.addItem(.separator())
         syncState = menu.addItem(withTitle: "Connecting…", action: nil, keyEquivalent: "")
@@ -98,6 +99,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func openPanel() { model.open(); window.takeKeyboard() }
     @objc private func openSettings() { model.open(.settings); window.takeKeyboard() }
+    @objc private func capture() { model.open(); model.startCapture(); window.takeKeyboard() }
     @objc private func toggleFocus() { model.workspace.toggleFocus() }
     @objc private func syncNow() { model.sync.retryNow() }
     @objc private func checkForUpdates() { UpdateService.shared.checkForUpdates() }

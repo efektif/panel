@@ -20,6 +20,7 @@ struct TodayPage: View {
                 }
                 prayers
                 Rule()
+                CaptureBar(model: model)
                 ForEach(model.alerts.prefix(2)) { alert in
                     Row(name: "\(alert.title). Open Server", action: { model.page = .server }) {
                         Image(systemName: "exclamationmark.circle").foregroundStyle(Ink.level(alert.level))
@@ -87,12 +88,11 @@ struct TodayPage: View {
     @ViewBuilder private var tasks: some View {
         let open = model.sync.tasks.filter { !$0.flag("done") }
         ForEach(open.prefix(3)) { task in
-            Row(name: "Complete \(task.text("title"))", action: { model.toggleDone(task) }) { TaskLabel(task: task, now: model.now) }
+            Row(name: "Complete \(task.text("title"))", action: { model.toggleDone(task) }) { TaskLabel(task: task, now: model.now, sync: model.sync) }
         }
-        PanelButton(open.isEmpty ? "Add a task" : open.count > 3 ? "Open tasks (\(open.count))" : "Open tasks") {
+        PanelButton(open.count > 3 ? "Show all \(open.count) tasks" : "Tasks and notes") {
             model.page = .tasks
             model.tasksSection = .tasks
-            if open.isEmpty { model.wantsField = .task }
         }
     }
 
@@ -108,15 +108,19 @@ struct TodayPage: View {
     }
 
     private var server: some View {
-        Row(name: "Open Server", action: { model.page = .server }) {
+        let online = model.sync.link == .online
+        let down = model.sync.services.filter(\.down)
+        let muted = down.allSatisfy { model.sync.snoozes.mutes($0.rule, at: model.now) }
+        return Row(name: "Open Server", action: { model.page = .server }) {
             Text(model.sync.serverState["hostname"] as? String ?? "Server").lineLimit(1)
             Spacer()
-            ForEach([("CPU", "cpuPercent"), ("Mem", "memPercent"), ("Disk", "diskPercent")], id: \.0) { label, key in
+            if !online { Text(model.sync.link == .offline ? "Offline" : "Not connected").foregroundStyle(Ink.dim) }
+            else if !down.isEmpty { Text(ServiceHealth.downLabel(down)).fontWeight(.semibold).foregroundStyle(muted ? Ink.text : Ink.alert).lineLimit(1) }
+            ForEach(online ? [("CPU", "cpuPercent"), ("Mem", "memPercent"), ("Disk", "diskPercent")] : [], id: \.0) { label, key in
                 let value = (model.sync.serverState[key] as? NSNumber)?.doubleValue ?? 0
                 Text("\(label) \(Int(value.rounded()))%").foregroundStyle(value >= 85 ? Ink.level(value) : Ink.dim).monospacedDigit()
             }
         }
         .font(.body13)
-        .opacity(model.sync.link == .online ? 1 : 0.75)
     }
 }

@@ -15,7 +15,7 @@ enum PanelStyle: String, CaseIterable {
 enum TasksSection: String, CaseIterable { case tasks = "Tasks", notes = "Notes" }
 enum ClipsSection: String, CaseIterable { case snippets = "Snippets", files = "Files", drop = "Phone Drop" }
 enum ServerSection: String, CaseIterable { case server = "Server", mac = "This Mac", usage = "Usage" }
-enum PanelField: Hashable { case task, noteTitle, noteBody, filter, city, address, token }
+enum PanelField: Hashable { case capture, noteTitle, noteBody, filter, city, address, token }
 
 /// The one thing the resting panel shows, most pressing first.
 enum Live: Equatable { case none, music, prayer, alert, focus }
@@ -23,10 +23,16 @@ enum Live: Equatable { case none, music, prayer, alert, focus }
 @MainActor
 final class PanelModel: ObservableObject {
     @Published private(set) var expanded = false
-    @Published var page: PanelPage = .today { didSet { if page != oldValue { selected = nil; armed = nil } } }
+    @Published var page: PanelPage = .today { didSet { if page != oldValue { selected = nil; armed = nil; muting = nil } } }
     @Published var tasksSection: TasksSection = .tasks { didSet { selected = nil } }
     @Published var clipsSection: ClipsSection = .snippets { didSet { selected = nil } }
-    @Published var serverSection: ServerSection = .server
+    @Published var serverSection: ServerSection = .server { didSet { muting = nil } }
+    /// The line being captured. It survives a page change, not Escape.
+    @Published var captureText = ""
+    @Published var captureKind = "task"
+    @Published var captureFocused = false
+    /// The rule whose mute choices are open.
+    @Published var muting: String?
     @Published var geometry = DesktopGeometry()
     @Published var style = PanelStyle(rawValue: UserDefaults.standard.string(forKey: "panel.style") ?? "") ?? .classic {
         didSet { UserDefaults.standard.set(style.rawValue, forKey: "panel.style") }
@@ -91,7 +97,9 @@ final class PanelModel: ObservableObject {
 
     // MARK: resting state
 
-    var alerts: [Notice] { sync.unseen.filter { $0.level != "info" } }
+    /// Muted alerts stay in the list on Server but never call for attention.
+    var alerts: [Notice] { sync.unseen.filter { $0.level != "info" && !sync.snoozes.mutes($0.rule, at: now) } }
+    var mutedAll: Bool { sync.snoozes.active(at: now).contains { $0.rule == "all" } }
     var nextPrayer: PrayerTime? { workspace.prayer?.next(after: now) }
 
     private func updateLive() {
@@ -135,6 +143,8 @@ final class PanelModel: ObservableObject {
         if expanded { sync.markNoticesSeen() }
         selected = nil
         armed = nil
+        muting = nil
+        wantsField = nil
         pinned = false
         expanded = false
     }
@@ -205,12 +215,23 @@ final class PanelModel: ObservableObject {
 
     // MARK: actions shared by buttons and keys
 
-    func addTask(_ raw: String) {
-        var title = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        let high = title.count > 1 && title.hasSuffix("!")
-        if high { title = String(title.dropLast()).trimmingCharacters(in: .whitespaces) }
-        guard !title.isEmpty else { return }
-        sync.save(kind: "task", data: ["title": title, "done": false, "due": NSNull(), "priority": high ? "high" : "normal", "pinned": false])
+    /// On Tasks the Tasks and Notes switch says what a captured line becomes.
+    var capturing: String { page == .tasks ? (tasksSection == .tasks ? "task" : "note") : captureKind }
+
+    func switchCaptureKind() {
+        if page == .tasks { tasksSection = tasksSection == .tasks ? .notes : .tasks }
+        else { captureKind = captureKind == "task" ? "note" : "task" }
+    }
+
+    func saveCapture() {
+        if workspace.capture(kind: capturing, captureText) { captureText = "" }
+        wantsField = .capture
+    }
+
+    /// Straight to typing a task or note, from any page.
+    func startCapture() {
+        if page == .tasks { closeNote() } else { page = .today }
+        wantsField = .capture
     }
 
     func togglePin(_ record: SyncRecord) { sync.patch(record, ["pinned": !record.pinned]) }
@@ -245,18 +266,19 @@ final class PanelModel: ObservableObject {
 
     /// What the footer says about the current page.
     var hint: String {
+        if captureFocused { return "Return save · Esc cancel · ⌘T \(capturing == "task" ? "note" : "task")" }
         switch page {
-        case .today: return "S focus"
+        case .today: return "C add task or note · S focus"
         case .focus: return workspace.timer.state.active ? "S pause or resume · X reset" : "S start"
         case .music: return media.controllable ? "Space play or pause" : ""
-        case .tasks: return note != nil ? "Esc save and go back" : tasksSection == .tasks ? "N new · Return done · X delete" : "N new · Return open · X delete"
+        case .tasks: return note != nil ? "Esc save and go back" : tasksSection == .tasks ? "N new · Return done · X delete" : "N new · C quick note · Return open · X delete"
         case .clips:
             switch clipsSection {
             case .snippets: return "Return copy · P pin · X redact · / filter"
             case .files: return "Return save or open · A add"
             case .drop: return ""
             }
-        case .server: return "T switch view"
+        case .server: return serverSection == .server && sync.canMute ? (mutedAll ? "M unmute alerts · T switch view" : "M mute alerts · T switch view") : "T switch view"
         case .settings: return ""
         }
     }
@@ -292,6 +314,7 @@ final class PanelModel: ObservableObject {
         if flags == .command {
             if let n = Int(text), n >= 1, n <= PanelPage.allCases.count { page = PanelPage.allCases[n - 1]; return true }
             if text == "n" { return newItem() }
+            if text == "t" && typing && note == nil && (page == .today || page == .tasks) { switchCaptureKind(); wantsField = .capture; return true }
             if text == "r" { sync.retryNow(); return true }
             if text == "z" && !typing && workspace.undo != nil { workspace.undoRemove(); return true }
             return false
@@ -315,6 +338,10 @@ final class PanelModel: ObservableObject {
         case "l": turn(1); return true
         case "x": return remove()
         case "n": return newItem()
+        case "c": startCapture(); return true
+        case "m" where page == .server && serverSection == .server && sync.canMute:
+            if mutedAll { workspace.unmute("all") } else { muting = "all" }
+            return true
         case "s" where page == .today || page == .focus: startOrPause(); return true
         case "u" where workspace.undo != nil: workspace.undoRemove(); return true
         case "p":
@@ -332,7 +359,9 @@ final class PanelModel: ObservableObject {
     /// Escape backs out one step at a time: field, note, then the panel.
     private func escape(typing: Bool) -> Bool {
         if armed != nil { armed = nil; return true }
+        if muting != nil { muting = nil; return true }
         if note != nil { closeNote(); return true }
+        if (page == .today || page == .tasks) && !captureText.isEmpty { captureText = ""; return !typing }
         if typing { if !clipFilter.isEmpty && page == .clips { clipFilter = "" }; return false }
         collapse()
         return true
@@ -340,7 +369,7 @@ final class PanelModel: ObservableObject {
 
     private func newItem() -> Bool {
         guard page == .tasks, note == nil else { return false }
-        if tasksSection == .tasks { wantsField = .task } else { openNote(nil) }
+        if tasksSection == .tasks { startCapture() } else { openNote(nil) }
         return true
     }
 

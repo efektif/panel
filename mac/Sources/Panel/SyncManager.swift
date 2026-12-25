@@ -16,6 +16,10 @@ final class SyncManager: ObservableObject {
     @Published private(set) var unseen: [Notice] = []
     @Published private(set) var serverState: [String: Any] = [:]
     @Published private(set) var serverStateAt: Date?
+    @Published private(set) var snoozes: [Snooze] = []
+    @Published private(set) var services: [ServiceHealth] = []
+    /// Captured items the server does not have yet.
+    @Published private(set) var waiting: Set<String> = []
     @Published private(set) var usageSummary: [String: Any] = [:]
     @Published private(set) var lastSync: Date?
 
@@ -27,6 +31,8 @@ final class SyncManager: ObservableObject {
     var onEvent: ((_ type: String, _ state: Any?) -> Void)?
     /// The server became reachable: reload what it does not replay.
     var onOnline: (() -> Void)?
+    /// The server has taken a captured item of this kind.
+    var onCaptured: ((_ kind: String) -> Void)?
     /// One polling round passed without a socket.
     var onPoll: (() -> Void)?
 
@@ -39,10 +45,12 @@ final class SyncManager: ObservableObject {
     private var rounds = 0
     private var syncing = false
     private var syncAgain = false
+    private var muteChanges = 0
 
     init(store: Store) {
         self.store = store
         self.deviceId = store.deviceId()
+        waiting = Set(store.waitingCaptures().map(\.id))
         reloadRecords()
         reloadNotices()
     }
@@ -129,13 +137,30 @@ final class SyncManager: ObservableObject {
         save(kind: record.kind, id: record.id, data: record.data.merging(change) { $1 }, after: record.updatedAt)
     }
 
+    /// Kept here at once, whatever the connection. False when there was nothing to save.
+    func capture(kind: String, _ text: String) -> Bool {
+        guard let data = Capture.parse(kind: kind, text) else { return false }
+        let record = SyncRecord(id: UUID().uuidString.lowercased(), kind: kind, updatedAt: nowMs(), deleted: false, deviceId: deviceId, data: data)
+        store.addCapture(record)
+        waiting.insert(record.id)
+        written(record)
+        return true
+    }
+
     func delete(_ record: SyncRecord, data: [String: Any] = [:]) {
+        // Not wanted on the server any more, so the ordinary sync carries the deletion.
+        forgetCapture(record.id)
         write(SyncRecord(id: record.id, kind: record.kind, updatedAt: max(nowMs(), record.updatedAt + 1), deleted: true, deviceId: deviceId, data: data))
     }
 
     @discardableResult
     private func write(_ record: SyncRecord) -> SyncRecord {
         store.upsert(record, dirty: true)
+        written(record)
+        return record
+    }
+
+    private func written(_ record: SyncRecord) {
         reload(kind: record.kind)
         pushTimer?.cancel()
         pushTimer = Task { [weak self] in
@@ -143,7 +168,12 @@ final class SyncManager: ObservableObject {
             guard !Task.isCancelled else { return }
             await self?.syncNow()
         }
-        return record
+    }
+
+    private func forgetCapture(_ id: String) {
+        guard waiting.contains(id) else { return }
+        store.dropCapture(id)
+        waiting.remove(id)
     }
 
     private func reloadRecords() {
@@ -183,6 +213,8 @@ final class SyncManager: ObservableObject {
             syncAgain = false
             let mine = generation
             do {
+                try await sendCaptures(api)
+                guard mine == generation else { return }
                 let sent = store.dirtyRecords()
                 if !sent.isEmpty {
                     let rejected = try await api.push(deviceId: deviceId, records: sent)
@@ -207,13 +239,36 @@ final class SyncManager: ObservableObject {
         } while syncAgain
     }
 
+    /// Items go out before the ordinary sync, which then carries what was edited since.
+    private func sendCaptures(_ api: APIClient) async throws {
+        let mine = generation
+        for (id, capturedAt) in store.waitingCaptures() {
+            guard let local = store.record(id: id) else { forgetCapture(id); continue }
+            do {
+                let reply = try await api.capture(local)
+                guard mine == generation else { return }
+                let next = Capture.settle(local: store.record(id: id), capturedAt: capturedAt, reply: reply, deviceId: deviceId)
+                store.upsert(next.record, dirty: next.dirty)
+                forgetCapture(id)
+                reload(kind: local.kind)
+                onCaptured?(local.kind)
+            } catch let error as APIError where error != .http(401) && error != .badReply {
+                guard mine == generation else { return }
+                // The ordinary sync takes it, under the same ID.
+                forgetCapture(id)
+            }
+        }
+    }
+
     private func refresh(usage: Bool) async {
         guard let api else { return }
         if let list = try? await api.notices() {
             list.forEach(store.addNotice)
             reloadNotices()
         }
-        if let state = try? await api.serverState() { take(serverState: state) }
+        // A reading asked for before a mute changed would undo it on screen.
+        let before = muteChanges
+        if let state = try? await api.serverState(), before == muteChanges { take(serverState: state) }
         if usage { await refreshUsage() }
     }
 
@@ -224,6 +279,27 @@ final class SyncManager: ObservableObject {
     private func take(serverState state: [String: Any]) {
         serverState = state
         serverStateAt = Date()
+        snoozes = Snooze.list(state["snoozes"])
+        services = ServiceHealth.list(state["services"])
+    }
+
+    // MARK: muted alerts
+
+    /// An older server sends no list of mutes, and is not offered what it cannot do.
+    var canMute: Bool { link == .online && serverState["snoozes"] != nil }
+
+    func mute(_ rule: String, seconds: Int) async -> Bool {
+        guard let api, let snooze = try? await api.mute(rule, seconds: seconds) else { return false }
+        muteChanges += 1
+        snoozes = snoozes.filter { $0.rule != rule } + [snooze]
+        return true
+    }
+
+    func unmute(_ rule: String) async -> Bool {
+        guard let api, (try? await api.unmute(rule)) != nil else { return false }
+        muteChanges += 1
+        snoozes.removeAll { $0.rule == rule }
+        return true
     }
 
     // MARK: socket

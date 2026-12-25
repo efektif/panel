@@ -4,6 +4,7 @@ import SwiftUI
 struct TaskLabel: View {
     let task: SyncRecord
     let now: Int64
+    let sync: SyncManager
 
     var body: some View {
         let done = task.flag("done")
@@ -11,6 +12,7 @@ struct TaskLabel: View {
         Text(Format.oneLine(task.text("title")).isEmpty ? "Untitled" : Format.oneLine(task.text("title")))
             .font(.body13).foregroundStyle(done ? Ink.dim : Ink.text).strikethrough(done).lineLimit(1)
         Spacer(minLength: 8)
+        Queued(record: task, sync: sync)
         if !done {
             if let due = task.number("due") {
                 let late = due < now
@@ -24,7 +26,6 @@ struct TaskLabel: View {
 
 struct TasksPage: View {
     @ObservedObject var model: PanelModel
-    @State private var entry = ""
     @FocusState private var field: PanelField?
 
     var body: some View {
@@ -38,7 +39,7 @@ struct TasksPage: View {
     }
 
     private func moveFocus() {
-        guard let wanted = model.wantsField, [.task, .noteTitle, .noteBody].contains(wanted) else { return }
+        guard let wanted = model.wantsField, [.noteTitle, .noteBody].contains(wanted) else { return }
         model.wantsField = nil
         // The field may only just be appearing.
         DispatchQueue.main.async { field = wanted }
@@ -52,36 +53,25 @@ struct TasksPage: View {
                 if model.tasksSection == .notes { PanelButton("New note") { model.openNote(nil) } }
                 else { Text("\(model.sync.tasks.filter { !$0.flag("done") }.count) open").font(.body13).foregroundStyle(Ink.dim).monospacedDigit() }
             }
+            // The switch above already says whether this adds a task or a note.
+            CaptureBar(model: model, choosable: false)
             if model.tasksSection == .tasks { taskList } else { noteList }
         }
     }
 
     private var taskList: some View {
-        VStack(spacing: 8) {
-            HStack(spacing: 6) {
-                TextField("New task", text: $entry, prompt: prompt("Add a task, end with ! for high priority"))
-                    .textFieldStyle(FieldStyle()).focused($field, equals: .task).onSubmit(add)
-                PanelButton("Add task", action: add).disabled(entry.trimmingCharacters(in: .whitespaces).isEmpty)
-            }
-            Rows(selected: model.selected) {
-                if model.sync.tasks.isEmpty { EmptyNote("No tasks. Press N to add one.") }
-                ForEach(model.sync.tasks) { task in
-                    let title = task.text("title")
-                    Row(selected: model.selected == task.id, name: task.flag("done") ? "Reopen \(title)" : "Complete \(title)", action: { model.toggleDone(task) }) {
-                        TaskLabel(task: task, now: model.now)
-                    } extra: {
-                        IconButton(task.pinned ? "pin.fill" : "pin", task.pinned ? "Unpin task" : "Pin task") { model.togglePin(task) }
-                        IconButton("trash", "Delete task") { model.workspace.remove(task, "Task") }
-                    }
+        Rows(selected: model.selected) {
+            if model.sync.tasks.isEmpty { EmptyNote("No tasks. Press N to add one.") }
+            ForEach(model.sync.tasks) { task in
+                let title = task.text("title")
+                Row(selected: model.selected == task.id, name: task.flag("done") ? "Reopen \(title)" : "Complete \(title)", action: { model.toggleDone(task) }) {
+                    TaskLabel(task: task, now: model.now, sync: model.sync)
+                } extra: {
+                    IconButton(task.pinned ? "pin.fill" : "pin", task.pinned ? "Unpin task" : "Pin task") { model.togglePin(task) }
+                    IconButton("trash", "Delete task") { model.workspace.remove(task, "Task") }
                 }
             }
         }
-    }
-
-    private func add() {
-        model.addTask(entry)
-        entry = ""
-        field = .task
     }
 
     private var noteList: some View {
@@ -92,6 +82,8 @@ struct TasksPage: View {
                 let heading = !title.isEmpty ? title : !first.isEmpty ? first : "Untitled"
                 Row(selected: model.selected == note.id, name: "Open \(heading)", action: { model.openNote(note) }) {
                     TwoLines(title: heading, detail: [title.isEmpty ? "" : first, Format.ago(note.updatedAt, now: model.now)].filter { !$0.isEmpty }.joined(separator: " · "))
+                    Spacer(minLength: 8)
+                    Queued(record: note, sync: model.sync)
                 } extra: {
                     IconButton(note.pinned ? "pin.fill" : "pin", note.pinned ? "Unpin note" : "Pin note") { model.togglePin(note) }
                     IconButton("trash", "Delete note") { model.workspace.remove(note, "Note") }
